@@ -1,0 +1,202 @@
+// 核心逻辑测试：用一台模拟显示器检查音量指令，再检查换算、声音处理和音量阶梯。
+// 编译时由 build.sh 自动运行，也可以单独运行：cc -o t Tests/core_test.c -lm && ./t
+#undef NDEBUG
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include "../Sources/core.h"
+
+// ---- 模拟显示器
+
+enum { OK, UNSUPPORTED, SILENT, WRITE_FAILS, ODD_LENGTH_BYTE, READ_FAILS, CORRUPT_TWICE };
+
+typedef struct { int volume, max, mode, corrupted, otherCode; uint32_t chip; uint8_t last[8]; } Monitor;
+
+static int monitorWrite(void *service, uint32_t chip, uint32_t offset, void *buf, uint32_t len) {
+    Monitor *m = service;
+    uint8_t *p = buf, sum = 0x6E ^ 0x51;
+    if (m->mode == WRITE_FAILS || chip != m->chip || offset != 0x51) return -1;
+    for (uint32_t i = 0; i + 1 < len; i++) sum ^= p[i];
+    assert(sum == p[len - 1]);
+    assert((uint32_t)(p[0] & 0x7F) == len - 2);
+    if (p[1] == 0x03) {
+        if (p[2] == VCP_VOLUME) m->volume = p[3] << 8 | p[4];
+        else m->otherCode = 1;
+    }
+    memcpy(m->last, p, len);
+    return 0;
+}
+
+static int monitorRead(void *service, uint32_t chip, uint32_t offset, void *buf, uint32_t len) {
+    Monitor *m = service;
+    if (m->mode == READ_FAILS) return -1;
+    if (m->mode == SILENT) return 0;
+    uint8_t r[11] = { 0x6E, 0x88, 0x02, m->mode == UNSUPPORTED, m->last[2], 0,
+                      (uint8_t)(m->max >> 8), (uint8_t)m->max, (uint8_t)(m->volume >> 8), (uint8_t)m->volume, 0 };
+    uint8_t sum = 0x50;
+    for (int i = 0; i < 10; i++) sum ^= r[i];
+    r[10] = sum;
+    if (m->mode == ODD_LENGTH_BYTE) r[1] = 0x51;
+    if (m->mode == CORRUPT_TWICE && m->corrupted++ < 2) r[10] ^= 0x55;
+    memcpy(buf, r, sizeof r);
+    return 0;
+}
+
+static void testDDC(void) {
+    const int expected[] = { DDC_OK, DDC_UNSUPPORTED, DDC_NO_REPLY, DDC_IO_ERROR, DDC_OK, DDC_NO_REPLY, DDC_OK };
+    const uint32_t chips[] = { 0x37, 0xB7 };
+    for (int k = 0; k < 2; k++) {
+        for (int mode = OK; mode <= CORRUPT_TWICE; mode++) {
+            Monitor m = { .volume = 35, .max = 100, .mode = mode, .chip = chips[k] };
+            ddc_bus bus = { monitorRead, monitorWrite, &m, chips[k] };
+            int cur = -1, max = -1;
+            int result = ddc_get(&bus, VCP_VOLUME, &cur, &max);
+            assert(result == expected[mode]);
+            if (result == DDC_OK) assert(cur == 35 && max == 100);
+            assert(m.volume == 35);                         // 读取不能改变音量
+            result = ddc_set(&bus, VCP_VOLUME, 60);
+            assert((result == DDC_OK) == (mode != WRITE_FAILS));
+            if (mode != WRITE_FAILS) assert(m.volume == 60);
+            assert(!m.otherCode);                           // 不能碰其他设置
+        }
+    }
+    for (int max = 1; max <= 1000; max++) {
+        int prev = 0;
+        assert(percent_to_raw(0, max) == 0 && percent_to_raw(100, max) == max);
+        for (int p = 0; p <= 100; p++) {
+            int raw = percent_to_raw(p, max);
+            assert(raw >= prev && raw <= max);
+            prev = raw;
+            if (max >= 100) assert(raw_to_percent(raw, max) == p);
+        }
+    }
+}
+
+static void testEDID(void) {
+    uint8_t e[128] = { 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0 }, sum = 0;
+    char name[14];
+    e[72 + 3] = 0xFC;
+    memcpy(e + 77, "TEST 27\n     ", 13);
+    for (int i = 0; i < 127; i++) sum += e[i];
+    e[127] = (uint8_t)-sum;
+    assert(edid_valid(e));
+    edid_name(e, name);
+    assert(strcmp(name, "TEST 27") == 0);
+    e[20] ^= 1;
+    assert(!edid_valid(e));
+}
+
+static void testMapping(void) {
+    const int floors[] = { 1, 2, 4, 6, 10, 15, 20, 30, 50 };
+    for (unsigned k = 0; k < sizeof floors / sizeof *floors; k++) {
+        hw_floor = floors[k];
+        double prevLoudness = -1;
+        int prevHardware = -1;
+        for (int x = 0; x <= 100; x++) {
+            int hw = soft_hardware(x);
+            float gain = soft_gain(x);
+            assert(hw >= prevHardware && hw <= 100 && gain >= 0 && gain <= 1);
+            if (x > 0 && x <= 50) assert(hw == hw_floor && hw * gain > prevLoudness);
+            if (x >= 50) assert(gain == 1);
+            assert(hw * gain >= prevLoudness);
+            prevHardware = hw;
+            prevLoudness = hw * gain;
+        }
+        assert(soft_hardware(0) == 0 && soft_hardware(100) == 100);
+        assert(soft_from_hardware(0) == 0 && soft_from_hardware(hw_floor) == 50 && soft_from_hardware(100) == 100);
+        for (int hw = 0; hw <= 100; hw++) {
+            int x = soft_from_hardware(hw);
+            assert(x >= 0 && x <= 100);
+            if (hw >= hw_floor) assert(abs(soft_hardware(x) - hw) <= 5);
+        }
+    }
+}
+
+static AudioBufferList *bufferList(int buffers, int channels, int frames) {
+    AudioBufferList *l = calloc(1, sizeof(AudioBufferList) + sizeof(AudioBuffer) * 8);
+    l->mNumberBuffers = (UInt32)buffers;
+    for (int b = 0; b < buffers; b++) {
+        l->mBuffers[b].mNumberChannels = (UInt32)channels;
+        l->mBuffers[b].mDataByteSize = (UInt32)(channels * frames * sizeof(float));
+        l->mBuffers[b].mData = malloc(l->mBuffers[b].mDataByteSize);
+        memset(l->mBuffers[b].mData, 0x7F, l->mBuffers[b].mDataByteSize);      // 预先填满杂音
+    }
+    return l;
+}
+
+static void freeList(AudioBufferList *l) {
+    for (UInt32 b = 0; b < l->mNumberBuffers; b++) free(l->mBuffers[b].mData);
+    free(l);
+}
+
+static void testAudio(void) {
+    enum { FRAMES = 480 };
+    AudioBufferList *in = bufferList(1, 2, FRAMES), *out = bufferList(1, 2, FRAMES);
+    float *i = in->mBuffers[0].mData, *o = out->mBuffers[0].mData;
+    for (int f = 0; f < FRAMES; f++) { i[2 * f] = 1; i[2 * f + 1] = -1; }
+
+    render_gain(in, out, 0, 0.25f);                         // 平滑过渡，没有突变
+    assert(o[0] > 0 && o[0] < 0.001f);
+    assert(fabsf(o[2 * FRAMES - 2] - 0.25f) < 1e-5f && fabsf(o[2 * FRAMES - 1] + 0.25f) < 1e-5f);
+    for (int f = 1; f < FRAMES; f++) assert(fabsf(o[2 * f] - o[2 * f - 2]) < 0.001f);
+
+    AudioBufferList *split = bufferList(2, 1, FRAMES);      // 左右声道分开存放
+    render_gain(in, split, 0.5f, 0.5f);
+    assert(((float *)split->mBuffers[0].mData)[7] == 0.5f && ((float *)split->mBuffers[1].mData)[7] == -0.5f);
+
+    AudioBufferList *wide = bufferList(1, 8, FRAMES);       // 多出来的声道必须是静音
+    render_gain(in, wide, 1, 1);
+    for (int f = 0; f < FRAMES; f++) {
+        float *frame = (float *)wide->mBuffers[0].mData + 8 * f;
+        assert(frame[0] == 1 && frame[1] == -1);
+        for (int c = 2; c < 8; c++) assert(frame[c] == 0);
+    }
+
+    in->mBuffers[0].mDataByteSize /= 2;                     // 数据不够时补静音，不能读越界
+    render_gain(in, out, 1, 1);
+    assert(o[FRAMES - 2] == 1 && o[FRAMES] == 0 && o[2 * FRAMES - 1] == 0);
+
+    AudioBufferList *none = bufferList(0, 0, 0);            // 没有输入时输出静音
+    render_gain(none, out, 1, 1);
+    for (int f = 0; f < 2 * FRAMES; f++) assert(o[f] == 0);
+
+    freeList(in); freeList(out); freeList(split); freeList(wide); freeList(none);
+}
+
+static void testBars(void) {
+    const double width = 268, bar = 6;
+    int prev = -1;
+    for (double x = -50; x < width + 50; x += 0.5) {
+        int v = slider_value(x, width, bar / 2);
+        assert(v >= prev && v >= 0 && v <= 100);
+        prev = v;
+    }
+    assert(slider_value(-50, width, 3) == 0 && slider_value(500, width, 3) == 100 && slider_value(5, 4, 3) == 0);
+    for (int n = 2; n <= 40; n++) {
+        assert(bar_left(0, n, width, bar) == 0 && fabs(bar_left(n - 1, n, width, bar) + bar - width) < 1e-9);
+        assert(bar_height(0, n, 8, 66) == 8 && bar_height(n - 1, n, 8, 66) == 66);
+        for (int v = 0; v <= 100; v++) {
+            int lit = 0;
+            for (int i = 0; i < n; i++) {
+                if (bar_lit(i, n, v)) { assert(lit == i); lit++; }        // 点亮的一定从左边连续开始
+            }
+            assert(v == 0 ? lit == 0 : lit >= 1);
+            if (v == 100) assert(lit == n);
+        }
+        // 点在某根小条的中心，亮到的最后一根就应该是它
+        for (int i = 1; i < n; i++) {
+            int v = slider_value(bar_left(i, n, width, bar) + bar / 2, width, bar / 2);
+            assert(bar_lit(i, n, v) && (i == n - 1 || !bar_lit(i + 1, n, v)));
+        }
+    }
+}
+
+int main(void) {
+    testDDC();
+    testEDID();
+    testMapping();
+    testAudio();
+    testBars();
+    puts("    全部通过");
+    return 0;
+}

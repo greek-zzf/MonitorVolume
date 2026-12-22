@@ -1,0 +1,1290 @@
+// 菜单栏音量工具：用滑块和键盘音量键控制外接显示器的音量。
+//
+// 工作方式
+//   1. 通过 DDC/CI 给显示器发音量指令（只写音量这一项，不动其他设置）。
+//   2. “低音量细调”用 Core Audio 的 process tap 接过送往显示器的声音，在内存里调小后再播放，
+//      解决有些显示器 1%–5% 就已经很响的问题。声音不录制、不保存、不上传，程序不联网。
+//
+#import <Cocoa/Cocoa.h>
+#import <ApplicationServices/ApplicationServices.h>
+#import <CoreAudio/CoreAudio.h>
+#import <CoreAudio/AudioHardwareTapping.h>
+#import <CoreAudio/CATapDescription.h>
+#import <IOKit/IOKitLib.h>
+#import <QuartzCore/QuartzCore.h>
+#import <ServiceManagement/ServiceManagement.h>
+#include <dlfcn.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <sys/sysctl.h>
+#include "core.h"
+#include "ui.h"
+
+// ---------------------------------------------------------------- 找显示器
+
+// macOS 没有公开的 DDC 接口，这几个函数是系统自带但未写进文档的，所以运行时再查找。
+typedef CFTypeRef (*AVCreateFn)(CFAllocatorRef, io_service_t);
+typedef IOReturn (*AVI2CFn)(CFTypeRef, uint32_t, uint32_t, void *, uint32_t);
+static AVCreateFn avCreate;
+static AVI2CFn avRead, avWrite;
+
+static int busRead(void *s, uint32_t chip, uint32_t off, void *buf, uint32_t len) {
+    return (int)avRead((CFTypeRef)s, chip, off, buf, len);
+}
+static int busWrite(void *s, uint32_t chip, uint32_t off, void *buf, uint32_t len) {
+    return (int)avWrite((CFTypeRef)s, chip, off, buf, len);
+}
+
+static BOOL loadPrivateAPI(void) {
+    dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY | RTLD_GLOBAL);
+    dlopen("/System/Library/Frameworks/CoreDisplay.framework/CoreDisplay", RTLD_LAZY | RTLD_GLOBAL);
+    avCreate = (AVCreateFn)dlsym(RTLD_DEFAULT, "IOAVServiceCreateWithService");
+    avRead   = (AVI2CFn)dlsym(RTLD_DEFAULT, "IOAVServiceReadI2C");
+    avWrite  = (AVI2CFn)dlsym(RTLD_DEFAULT, "IOAVServiceWriteI2C");
+    return avCreate && avRead && avWrite;
+}
+
+// 下面这些变量只在 gQueue 上读写
+static dispatch_queue_t gQueue;
+static CFTypeRef gService;
+static ddc_bus gBus;
+static int gMax = 100;
+static NSString *gName;
+static NSString *gWanted;             // 正在播放声音的显示器叫什么，有多台时靠它挑选
+
+static BOOL propertyEquals(io_registry_entry_t entry, CFStringRef key, NSString *want) {
+    id value = CFBridgingRelease(IORegistryEntryCreateCFProperty(entry, key, kCFAllocatorDefault, 0));
+    return [value isKindOfClass:[NSString class]] && [value isEqualToString:want];
+}
+
+static BOOL findMonitor(void) {
+    if (gService) { CFRelease(gService); gService = NULL; }
+    gName = nil;
+
+    io_iterator_t it = 0;
+    if (IOServiceGetMatchingServices(0, IOServiceMatching("DCPAVServiceProxy"), &it) != KERN_SUCCESS) return NO;
+
+    int bestScore = 0;
+    io_service_t proxy;
+    while ((proxy = IOIteratorNext(it))) {
+        CFTypeRef service = propertyEquals(proxy, CFSTR("Location"), @"External")
+                          ? avCreate(kCFAllocatorDefault, proxy) : NULL;
+        if (service) {
+            // M1 和基础版 M2 的 HDMI 口经过一颗转换芯片，要换一个地址
+            uint32_t chip = 0x37;
+            io_registry_entry_t parent = 0;
+            if (IORegistryEntryGetParentEntry(proxy, kIOServicePlane, &parent) == KERN_SUCCESS) {
+                if (propertyEquals(parent, CFSTR("EPICProviderClass"), @"AppleDCPMCDP29XX")) chip = 0xB7;
+                IOObjectRelease(parent);
+            }
+
+            uint8_t edid[128] = { 0 };
+            NSString *name = @"外接显示器";
+            int score = 1;
+            if (avRead(service, 0x50, 0, edid, sizeof edid) == kIOReturnSuccess && edid_valid(edid)) {
+                char text[14];
+                edid_name(edid, text);
+                if (text[0]) name = [NSString stringWithUTF8String:text];
+                if (gWanted.length && text[0]) {
+                    if ([name isEqualToString:gWanted]) score = 3;
+                    else if ([name containsString:gWanted] || [gWanted containsString:name]) score = 2;
+                }
+            }
+            if (score > bestScore) {
+                bestScore = score;
+                if (gService) CFRelease(gService);
+                gService = service;
+                service = NULL;
+                gBus = (ddc_bus){ busRead, busWrite, (void *)gService, chip };
+                gName = name;
+            }
+            if (service) CFRelease(service);
+        }
+        IOObjectRelease(proxy);
+    }
+    IOObjectRelease(it);
+    return gService != NULL;
+}
+
+static int readVolume(int *percent) {
+    int cur = 0, max = 0;
+    int r = ddc_get(&gBus, VCP_VOLUME, &cur, &max);
+    if (r == DDC_OK) {
+        gMax = max > 0 ? max : 100;
+        *percent = raw_to_percent(cur, gMax);
+    }
+    return r;
+}
+
+static BOOL writeVolume(int percent) {
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if ((!gService || attempt) && !findMonitor()) return NO;
+        if (ddc_set(&gBus, VCP_VOLUME, percent_to_raw(percent, gMax)) == DDC_OK) return YES;
+    }
+    return NO;
+}
+
+// ---------------------------------------------------------------- 当前声音输出
+
+static AudioDeviceID defaultOutput(void) {
+    AudioDeviceID dev = kAudioObjectUnknown;
+    UInt32 size = sizeof dev;
+    AudioObjectPropertyAddress a = { kAudioHardwarePropertyDefaultOutputDevice,
+                                     kAudioObjectPropertyScopeGlobal, 0 };
+    AudioObjectGetPropertyData(kAudioObjectSystemObject, &a, 0, NULL, &size, &dev);
+    return dev;
+}
+
+static BOOL outputIsMonitor(void) {
+    AudioDeviceID dev = defaultOutput();
+    UInt32 transport = 0, size = sizeof transport;
+    AudioObjectPropertyAddress a = { kAudioDevicePropertyTransportType,
+                                     kAudioObjectPropertyScopeGlobal, 0 };
+    if (dev == kAudioObjectUnknown ||
+        AudioObjectGetPropertyData(dev, &a, 0, NULL, &size, &transport) != noErr) return NO;
+    return transport == kAudioDeviceTransportTypeHDMI || transport == kAudioDeviceTransportTypeDisplayPort;
+}
+
+static NSString *outputName(void) {
+    CFStringRef name = NULL;
+    UInt32 size = sizeof name;
+    AudioObjectPropertyAddress a = { kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal, 0 };
+    if (AudioObjectGetPropertyData(defaultOutput(), &a, 0, NULL, &size, &name) != noErr || !name) return @"未知";
+    return CFBridgingRelease(name);
+}
+
+// ---------------------------------------------------------------- 先减弱、再送给显示器
+
+// 查询和请求“系统音频录制”授权。没有授权时系统只会给出一片寂静，所以必须先确认再启动。
+enum { PERM_GRANTED = 0, PERM_DENIED = 1, PERM_UNKNOWN = 2, PERM_UNAVAILABLE = 3 };
+typedef int (*TCCPreflightFn)(CFStringRef, CFDictionaryRef);
+typedef void (*TCCRequestFn)(CFStringRef, CFDictionaryRef, void (^)(BOOL));
+static TCCPreflightFn tccPreflight;
+static TCCRequestFn tccRequest;
+#define AUDIO_SERVICE CFSTR("kTCCServiceAudioCapture")
+
+static void loadTCC(void) {
+    void *h = dlopen("/System/Library/PrivateFrameworks/TCC.framework/TCC", RTLD_LAZY);
+    if (!h) return;
+    tccPreflight = (TCCPreflightFn)dlsym(h, "TCCAccessPreflight");
+    tccRequest = (TCCRequestFn)dlsym(h, "TCCAccessRequest");
+}
+
+static int audioPermission(void) {
+    if (!tccPreflight || !tccRequest) return PERM_UNAVAILABLE;
+    int r = tccPreflight(AUDIO_SERVICE, NULL);
+    return r == 0 ? PERM_GRANTED : r == 1 ? PERM_DENIED : PERM_UNKNOWN;
+}
+
+static _Atomic float gGain = 1.0f;       // 目标音量，界面线程写，音频线程读
+static float gCurrentGain;               // 只在音频线程上用
+static _Atomic unsigned gCallbacks;
+
+static OSStatus gainIO(AudioObjectID dev, const AudioTimeStamp *now, const AudioBufferList *in,
+                       const AudioTimeStamp *inTime, AudioBufferList *out, const AudioTimeStamp *outTime,
+                       void *info) {
+    float target = atomic_load_explicit(&gGain, memory_order_relaxed);
+    render_gain(in, out, gCurrentGain, target);
+    gCurrentGain = target;
+    atomic_fetch_add_explicit(&gCallbacks, 1, memory_order_relaxed);
+    return noErr;
+}
+
+static OSStatus silentIO(AudioObjectID dev, const AudioTimeStamp *now, const AudioBufferList *in,
+                         const AudioTimeStamp *inTime, AudioBufferList *out, const AudioTimeStamp *outTime,
+                         void *info) {
+    for (UInt32 b = 0; b < out->mNumberBuffers; b++)
+        if (out->mBuffers[b].mData) memset(out->mBuffers[b].mData, 0, out->mBuffers[b].mDataByteSize);
+    return noErr;
+}
+
+// 下面这些只在 gAudioQueue 上使用
+static dispatch_queue_t gAudioQueue;
+static AudioObjectID gTapID, gAggregate;
+static AudioDeviceIOProcID gProc;
+
+static UInt32 streamBytes(AudioObjectID dev, AudioObjectPropertyScope scope) {
+    AudioObjectPropertyAddress a = { kAudioDevicePropertyStreams, scope, 0 };
+    UInt32 size = 0;
+    return AudioObjectGetPropertyDataSize(dev, &a, 0, NULL, &size) == noErr ? size : 0;
+}
+
+static AudioObjectID ownProcess(void) {
+    pid_t pid = getpid();
+    AudioObjectID obj = kAudioObjectUnknown;
+    UInt32 size = sizeof obj;
+    AudioObjectPropertyAddress a = { kAudioHardwarePropertyTranslatePIDToProcessObject,
+                                     kAudioObjectPropertyScopeGlobal, 0 };
+    AudioObjectGetPropertyData(kAudioObjectSystemObject, &a, sizeof pid, &pid, &size, &obj);
+    return obj;
+}
+
+static void tapStop(void) {
+    if (gProc) {
+        AudioDeviceStop(gAggregate, gProc);
+        AudioDeviceDestroyIOProcID(gAggregate, gProc);
+        gProc = NULL;
+    }
+    if (gAggregate) { AudioHardwareDestroyAggregateDevice(gAggregate); gAggregate = 0; }
+    if (gTapID) { AudioHardwareDestroyProcessTap(gTapID); gTapID = 0; }
+}
+
+// 成功返回 0；失败返回出错的步骤编号，并把系统错误码放进 *err
+static int tapStart(AudioDeviceID dev, OSStatus *err) {
+    *err = noErr;
+    CFStringRef uidRef = NULL;
+    UInt32 size = sizeof uidRef;
+    AudioObjectPropertyAddress a = { kAudioDevicePropertyDeviceUID, kAudioObjectPropertyScopeGlobal, 0 };
+    *err = AudioObjectGetPropertyData(dev, &a, 0, NULL, &size, &uidRef);
+    if (*err != noErr || !uidRef) return 1;
+    NSString *uid = CFBridgingRelease(uidRef);
+
+    // 必须把自己排除在外，否则会把自己放出的声音再收回来
+    AudioObjectID me = ownProcess();
+    if (!me) {
+        AudioDeviceIOProcID warm = NULL;
+        if (AudioDeviceCreateIOProcID(dev, silentIO, NULL, &warm) == noErr) {
+            AudioDeviceStart(dev, warm);
+            for (int i = 0; i < 20 && !me; i++) { usleep(50000); me = ownProcess(); }
+            AudioDeviceStop(dev, warm);
+            AudioDeviceDestroyIOProcID(dev, warm);
+        }
+    }
+    if (!me) return 2;
+
+    // 只接管送往显示器的声音，耳机、音箱等其他设备不受影响
+    CATapDescription *desc = [[CATapDescription alloc] initExcludingProcesses:@[ @(me) ]
+                                                                 andDeviceUID:uid withStream:0];
+    desc.name = @"MonitorVolume";
+    [desc setPrivate:YES];
+    desc.muteBehavior = CATapMutedWhenTapped;
+    *err = AudioHardwareCreateProcessTap(desc, &gTapID);
+    if (*err != noErr || !gTapID) return 3;
+
+    AudioStreamBasicDescription fmt = { 0 };
+    size = sizeof fmt;
+    a.mSelector = kAudioTapPropertyFormat;
+    *err = AudioObjectGetPropertyData(gTapID, &a, 0, NULL, &size, &fmt);
+    if (*err != noErr || fmt.mFormatID != kAudioFormatLinearPCM ||
+        !(fmt.mFormatFlags & kAudioFormatFlagIsFloat) || fmt.mBitsPerChannel != 32) return 4;
+
+    NSDictionary *device = @{
+        @(kAudioAggregateDeviceNameKey): @"MonitorVolume",
+        @(kAudioAggregateDeviceUIDKey): NSUUID.UUID.UUIDString,
+        @(kAudioAggregateDeviceMainSubDeviceKey): uid,
+        @(kAudioAggregateDeviceIsPrivateKey): @YES,
+        @(kAudioAggregateDeviceIsStackedKey): @NO,
+        @(kAudioAggregateDeviceTapAutoStartKey): @NO,      // 设为 YES 会卡住其他 App 打开麦克风
+        @(kAudioAggregateDeviceSubDeviceListKey): @[ @{ @(kAudioSubDeviceUIDKey): uid } ],
+        @(kAudioAggregateDeviceTapListKey): @[ @{ @(kAudioSubTapUIDKey): desc.UUID.UUIDString,
+                                                  @(kAudioSubTapDriftCompensationKey): @YES } ],
+    };
+    *err = AudioHardwareCreateAggregateDevice((__bridge CFDictionaryRef)device, &gAggregate);
+    if (*err != noErr || !gAggregate) return 5;
+    for (int i = 0; i < 20; i++) {
+        if (streamBytes(gAggregate, kAudioObjectPropertyScopeInput) &&
+            streamBytes(gAggregate, kAudioObjectPropertyScopeOutput)) break;
+        usleep(50000);
+    }
+
+    gCurrentGain = 0.0f;
+    atomic_store(&gCallbacks, 0);
+    *err = AudioDeviceCreateIOProcID(gAggregate, gainIO, NULL, &gProc);
+    if (*err != noErr || !gProc) return 6;
+    *err = AudioDeviceStart(gAggregate, gProc);
+    if (*err != noErr) return 7;
+    for (int i = 0; i < 40; i++) {
+        if (atomic_load(&gCallbacks) > 2) return 0;
+        usleep(50000);
+    }
+    return 8;           // 启动了却没有动静：宁可退回原来的方式，也不能让你听不到声音
+}
+
+static double nominalRate(AudioDeviceID dev) {
+    Float64 rate = 0;
+    UInt32 size = sizeof rate;
+    AudioObjectPropertyAddress a = { kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal, 0 };
+    AudioObjectGetPropertyData(dev, &a, 0, NULL, &size, &rate);
+    return rate;
+}
+
+// ---------------------------------------------------------------- 自检
+
+static int diagnose(void) {
+    char chip[128] = "未知";
+    size_t len = sizeof chip;
+    sysctlbyname("machdep.cpu.brand_string", chip, &len, NULL, 0);
+    printf("  芯片：%s\n", chip);
+    printf("  系统：%s\n", NSProcessInfo.processInfo.operatingSystemVersionString.UTF8String);
+    printf("  声音输出：%s%s\n", outputName().UTF8String, outputIsMonitor() ? "（显示器）" : "（不是显示器）");
+    if (outputIsMonitor()) gWanted = outputName();
+    if (!findMonitor()) {
+        printf("  显示器：没有找到\n");
+        return 2;
+    }
+    printf("  显示器：%s（地址 0x%02X）\n", gName.UTF8String, gBus.chip);
+
+    int percent = 0;
+    int r = readVolume(&percent);
+    if (r == DDC_OK) {
+        BOOL ok = writeVolume(percent);     // 把读到的值原样写回，不改变音量
+        printf("  读取音量：成功，当前 %d%%\n  发送音量：%s\n", percent, ok ? "成功" : "失败");
+        return ok ? 0 : 3;
+    }
+    printf("  读取音量：%s\n", r == DDC_UNSUPPORTED ? "显示器说不支持音量指令" :
+                              r == DDC_IO_ERROR   ? "指令发不出去" : "显示器没有回应");
+    return r == DDC_UNSUPPORTED ? 4 : 5;
+}
+
+// ---------------------------------------------------------------- 菜单栏程序
+
+static NSString *const kSavedVolume = @"volume";          // 普通模式
+static NSString *const kSoftVolume = @"softVolume";       // 低音量细调模式
+static NSString *const kFineOff = @"fineControlOff";
+static NSString *const kFloor = @"hardwareFloor";
+static NSString *const kSetupDone = @"setupDone";
+static NSString *const kAskedKeys = @"askedAccessibility";
+
+static NSString *appName(void) {
+    return [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleName"] ?: @"MonitorVolume";
+}
+static _Atomic int gTarget = -1;
+
+static CGEventRef onSystemKey(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *info);
+
+@interface MVApp : NSObject <NSApplicationDelegate, NSPopoverDelegate, NSWindowDelegate>
+- (void)writeSnapshotsTo:(NSString *)folder;
+@end
+
+@implementation MVApp {
+    NSStatusItem *_item;
+    NSMenu *_moreMenu;
+
+    // 点图标弹出的面板
+    NSPopover *_panel;
+    NSTimeInterval _panelClosedAt;
+    MVCanvas *_panelView, *_panelBody;
+    NSTextField *_nameLabel, *_number, *_noticeText, *_fineNote;
+    MVCard *_notice;
+    MVButton *_noticeButton, *_muteButton;
+    MVBars *_bars;
+    MVSwitch *_fineSwitch;
+
+    // 设置窗口
+    NSWindow *_window;
+    NSTextField *_headline, *_subline, *_conflict;
+    MVStep *_stepMonitor, *_stepAudio, *_stepKeys;
+    MVSwitch *_loginSwitch;
+    NSSegmentedControl *_loudness;
+
+    // 按音量键时的提示
+    NSPanel *_hud;
+    NSImageView *_hudIcon;
+    MVBars *_hudBars;
+    NSTextField *_hudText;
+
+    NSTimer *_permissionTimer;
+    CFMachPortRef _tap;
+    int _volume;                // 滑块上的数字
+    int _hw;                    // 最近一次发给显示器或从显示器读到的音量，-1 表示不知道
+    int _beforeMute;
+    BOOL _connected, _outputIsMonitor, _screensAsleep;
+    BOOL _soft;                 // 低音量细调正在工作
+    BOOL _tapWanted;
+    AudioDeviceID _output;
+    double _tapRate;
+    int _perm;                  // “系统音频录制”授权的最近状态
+    NSString *_tapError;
+    BOOL _found;
+    int _reply;                 // 显示器对“读取音量”的回应，见 DDC_OK 等
+    NSString *_name;
+    NSUInteger _edits, _hudToken, _tapGeneration;
+    BOOL _sampling;             // 正在生成界面截图，状态是假的
+}
+
+- (void)applicationDidFinishLaunching:(NSNotification *)note {
+    if ([self mustMoveToApplications]) return;
+
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSNumber *saved = [defaults objectForKey:kSavedVolume];
+    _volume = saved ? MAX(0, MIN(100, saved.intValue)) : 20;   // 读不到真实音量时，从较小的值起步
+    _beforeMute = 20;
+    _hw = -1;
+    _reply = DDC_IO_ERROR;
+    _perm = audioPermission();
+    [self migrateOldLoginItem];
+
+    [self buildStatusItem];
+    [self buildPanel];
+    [self buildHUD];
+    [self watchAudioOutput];
+
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(displaysChanged:)
+               name:NSApplicationDidChangeScreenParametersNotification object:nil];
+    NSNotificationCenter *ws = NSWorkspace.sharedWorkspace.notificationCenter;
+    [ws addObserver:self selector:@selector(displaysChanged:) name:NSWorkspaceDidWakeNotification object:nil];
+    [ws addObserver:self selector:@selector(screensSlept:) name:NSWorkspaceScreensDidSleepNotification object:nil];
+    [ws addObserver:self selector:@selector(screensWoke:) name:NSWorkspaceScreensDidWakeNotification object:nil];
+    [self rescan:nil];
+
+    [self installKeyTap];
+    [self startPolling];
+    if (![defaults boolForKey:kSetupDone]) [self showSettings:nil];
+}
+
+// 已经在运行时再次双击图标，就打开设置窗口：很多人一时找不到菜单栏图标
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)app hasVisibleWindows:(BOOL)visible {
+    [self showSettings:nil];
+    return NO;
+}
+
+// 直接在安装包里双击时，系统会从一个临时位置运行程序，授权和自动启动都会失效
+- (BOOL)mustMoveToApplications {
+    NSString *path = NSBundle.mainBundle.bundlePath;
+    if (![path hasPrefix:@"/Volumes/"] && ![path containsString:@"/AppTranslocation/"]) return NO;
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = [NSString stringWithFormat:@"请先把 %@ 拖到“应用程序”文件夹", appName()];
+    alert.informativeText = @"拖过去以后，再从“应用程序”里打开它。";
+    [alert addButtonWithTitle:@"好"];
+    [NSApp activate];
+    [alert runModal];
+    [NSApp terminate:nil];
+    return YES;
+}
+
+- (void)applicationWillTerminate:(NSNotification *)note {
+    dispatch_sync(gAudioQueue, ^{ tapStop(); });
+}
+
+- (void)startPolling {
+    if (_permissionTimer) return;
+    _permissionTimer = [NSTimer scheduledTimerWithTimeInterval:2 target:self
+                            selector:@selector(pollPermissions) userInfo:nil repeats:YES];
+}
+
+// 在系统设置里打开授权后，这里会自动发现，不需要重新启动
+- (void)pollPermissions {
+    [self installKeyTap];
+    _perm = audioPermission();
+    BOOL audioSettled = ![self fineEnabled] || _perm == PERM_GRANTED || _perm == PERM_UNAVAILABLE;
+    [self reconcile:NO];
+    if (_window.visible) {
+        [self updateUI];
+    } else if (_tap && audioSettled) {
+        [_permissionTimer invalidate];
+        _permissionTimer = nil;
+    }
+}
+
+// ---- 菜单栏图标和面板
+
+- (void)buildStatusItem {
+    _item = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
+    _item.button.target = self;
+    _item.button.action = @selector(statusClicked:);
+    [_item.button sendActionOn:NSEventMaskLeftMouseUp | NSEventMaskRightMouseUp];
+}
+
+- (void)addTo:(NSMenu *)menu title:(NSString *)title target:(id)target action:(SEL)action {
+    NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title action:action keyEquivalent:@""];
+    item.target = target;
+    [menu addItem:item];
+}
+
+- (void)buildPanel {
+    _moreMenu = [[NSMenu alloc] init];
+    [self addTo:_moreMenu title:@"设置…" target:self action:@selector(showSettings:)];
+    [self addTo:_moreMenu title:@"重新检测显示器" target:self action:@selector(rescan:)];
+    [self addTo:_moreMenu title:[@"关于 " stringByAppendingString:appName()] target:self action:@selector(showAbout:)];
+    [_moreMenu addItem:[NSMenuItem separatorItem]];
+    [self addTo:_moreMenu title:@"退出" target:NSApp action:@selector(terminate:)];
+
+    NSColor *gray = NSColor.secondaryLabelColor;
+    _panelView = [[MVCanvas alloc] initWithFrame:NSMakeRect(0, 0, 304, 258)];
+    _nameLabel = addLabel(_panelView, @"", NSMakeRect(16, 16, 230, 18), 13, NSFontWeightSemibold, NSColor.labelColor);
+    MVButton *more = [MVButton buttonIn:_panelView frame:NSMakeRect(262, 11, 28, 28) target:self action:@selector(showMore:)];
+    [more setSymbol:@"ellipsis" size:12 label:@"更多"];
+
+    _notice = [[MVCard alloc] initWithFrame:NSMakeRect(18, 46, 268, 46)];
+    _notice.fill = noticeFill();
+    _notice.radius = 14;
+    [_panelView addSubview:_notice];
+    _noticeText = addLabel(_notice, @"", NSMakeRect(12, 14, 160, 18), 12.5, NSFontWeightMedium, noticeInk());
+    _noticeButton = [MVButton buttonIn:_notice frame:NSMakeRect(182, 9, 76, 28) target:self action:@selector(noticeClicked:)];
+    _noticeButton.fill = noticeButton();
+    _noticeButton.ink = hexColor(0x2B2006, 1);
+
+    _panelBody = [[MVCanvas alloc] initWithFrame:NSMakeRect(0, 44, 304, 214)];
+    [_panelView addSubview:_panelBody];
+    _number = addLabel(_panelBody, @"", NSMakeRect(16, 2, 190, 56), 46, NSFontWeightSemibold, NSColor.labelColor);
+    _muteButton = [MVButton buttonIn:_panelBody frame:NSMakeRect(242, 10, 44, 44) target:self action:@selector(toggleMute:)];
+    _bars = [[MVBars alloc] initWithFrame:NSMakeRect(18, 70, 268, 66)];
+    __weak MVApp *app = self;
+    _bars.onChange = ^(int value) { [app setVolume:value showHUD:NO]; };
+    [_panelBody addSubview:_bars];
+
+    MVCard *line = [[MVCard alloc] initWithFrame:NSMakeRect(18, 150, 268, 1)];
+    line.fill = lineColor();
+    [_panelBody addSubview:line];
+    addLabel(_panelBody, @"低音量细调", NSMakeRect(16, 161, 200, 18), 13, NSFontWeightMedium, NSColor.labelColor);
+    _fineNote = addLabel(_panelBody, @"", NSMakeRect(16, 180, 222, 16), 11.5, NSFontWeightRegular, gray);
+    _fineSwitch = [MVSwitch switchIn:_panelBody at:NSMakePoint(242, 166) label:@"低音量细调"
+                              target:self action:@selector(toggleFine:)];
+
+    NSViewController *content = [[NSViewController alloc] init];
+    content.view = _panelView;
+    _panel = [[NSPopover alloc] init];
+    _panel.contentViewController = content;
+    _panel.behavior = NSPopoverBehaviorTransient;
+    _panel.delegate = self;
+    [self updateUI];
+}
+
+- (void)statusClicked:(NSStatusBarButton *)button {
+    if (NSApp.currentEvent.type == NSEventTypeRightMouseUp) {
+        [_moreMenu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, button.bounds.size.height + 5) inView:button];
+        return;
+    }
+    // 面板开着时点图标，系统会先把它关掉；这一下就不要再打开了
+    if (_panel.shown) { [_panel performClose:nil]; return; }
+    if (NSProcessInfo.processInfo.systemUptime - _panelClosedAt < 0.3) return;
+
+    _perm = audioPermission();
+    [self syncFindingMonitor:NO];      // 你可能刚用显示器摇杆调过音量，打开时同步一次
+    [self updateUI];
+    [NSApp activate];
+    [_panel showRelativeToRect:button.bounds ofView:button preferredEdge:NSRectEdgeMinY];
+    [_panelView.window makeKeyWindow];
+    [_panelView.window makeFirstResponder:_bars];
+}
+
+- (void)popoverDidClose:(NSNotification *)note {
+    [_bars endDrag];
+    _panelClosedAt = NSProcessInfo.processInfo.systemUptime;
+}
+
+- (void)showMore:(NSButton *)button {
+    [_moreMenu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, button.bounds.size.height + 4) inView:button];
+}
+
+- (BOOL)keysEnabled {
+    return _tap != NULL || _sampling;
+}
+
+- (void)updateUI {
+    [self updateStatusIcon];
+    if (_panelView) [self updatePanel];
+    if (_window.visible || _sampling) [self updateSettings];
+}
+
+- (NSString *)speakerSymbol {
+    return _volume == 0 ? @"speaker.slash.fill" : _volume < 50 ? @"speaker.wave.1.fill" : @"speaker.wave.3.fill";
+}
+
+- (void)updateStatusIcon {
+    NSImage *image = [NSImage imageWithSystemSymbolName:[self speakerSymbol] accessibilityDescription:appName()];
+    image.template = YES;
+    _item.button.image = image;
+    _item.button.appearsDisabled = !_connected;
+}
+
+- (void)updatePanel {
+    _nameLabel.stringValue = !_found ? @"没有找到外接显示器"
+        : _reply == DDC_UNSUPPORTED ? [_name stringByAppendingString:@" 不支持调音量"]
+        : !_connected ? [_name stringByAppendingString:@" 没有响应"] : _name;
+
+    // 只有需要你处理的时候才出现提醒，一次只说最要紧的一件
+    NSString *notice = nil, *button = nil;
+    if (!_connected) { notice = @"现在还调不了音量"; button = @"看看原因"; }
+    else if (![self keysEnabled]) { notice = @"键盘音量键还没启用"; button = @"去启用"; }
+    else if (!_outputIsMonitor) { notice = @"声音没从显示器播放"; button = @"去切换"; }
+    _notice.hidden = notice == nil;
+    _noticeText.stringValue = notice ?: @"";
+    [_noticeButton setText:button ?: @""];
+    CGFloat top = notice ? 100 : 44;
+    _panelBody.frame = NSMakeRect(0, top, 304, 214);
+    NSSize size = NSMakeSize(304, top + 214);
+    if (!NSEqualSizes(_panel.contentSize, size)) {
+        [_panelView setFrameSize:size];
+        _panel.contentSize = size;
+    }
+
+    NSMutableAttributedString *number = [[NSMutableAttributedString alloc]
+        initWithString:[NSString stringWithFormat:@"%d", _volume] attributes:@{
+            NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:46 weight:NSFontWeightSemibold],
+            NSForegroundColorAttributeName: NSColor.labelColor, NSKernAttributeName: @-1.2 }];
+    [number appendAttributedString:[[NSAttributedString alloc] initWithString:@" %" attributes:@{
+            NSFontAttributeName: [NSFont systemFontOfSize:20 weight:NSFontWeightMedium],
+            NSForegroundColorAttributeName: NSColor.secondaryLabelColor }]];
+    _number.attributedStringValue = number;
+
+    _bars.value = _volume;
+    _bars.active = _connected;
+    BOOL muted = _volume == 0;
+    _muteButton.fill = muted ? NSColor.labelColor : softFill();
+    _muteButton.ink = muted ? NSColor.windowBackgroundColor : NSColor.labelColor;
+    [_muteButton setSymbol:muted ? @"speaker.slash.fill" : @"speaker.wave.2.fill" size:17
+                     label:muted ? @"取消静音" : @"静音"];
+    _muteButton.enabled = _connected;
+
+    BOOL needsPermission = _perm == PERM_DENIED || _perm == PERM_UNKNOWN;
+    _fineNote.stringValue = _perm == PERM_UNAVAILABLE ? @"这个系统不支持"
+        : [self fineEnabled] && needsPermission ? @"需要你允许一次，点开关去设置"
+        : [self fineEnabled] && _tapError ? _tapError : @"先在 Mac 里减弱，再送给显示器";
+    _fineSwitch.enabled = _perm != PERM_UNAVAILABLE;
+    _fineSwitch.state = [self fineEnabled] && !needsPermission && _perm != PERM_UNAVAILABLE && !_tapError
+                      ? NSControlStateValueOn : NSControlStateValueOff;
+    _fineSwitch.needsDisplay = YES;
+}
+
+- (void)noticeClicked:(id)sender {
+    [_panel performClose:nil];
+    if (_connected && [self keysEnabled]) [self monitorButton:nil];
+    else [self showSettings:nil];
+}
+
+// ---- 读写音量
+
+- (void)displaysChanged:(NSNotification *)note {
+    // 刚唤醒或刚插上时显示器还没准备好，稍等再找
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        [self rescan:nil];
+    });
+}
+
+// 显示器睡眠后就停掉音频处理，不妨碍 Mac 自动进入睡眠
+- (void)screensSlept:(NSNotification *)note {
+    _screensAsleep = YES;
+    [self reconcile:NO];
+}
+
+- (void)screensWoke:(NSNotification *)note {
+    _screensAsleep = NO;
+    [self displaysChanged:note];
+}
+
+- (void)rescan:(id)sender {
+    [self syncFindingMonitor:YES];
+}
+
+- (void)syncFindingMonitor:(BOOL)find {
+    NSUInteger edits = _edits;
+    NSString *wanted = _outputIsMonitor ? outputName() : nil;
+    dispatch_async(gQueue, ^{
+        if (wanted) gWanted = wanted;
+        BOOL found = (gService && !find) || findMonitor();
+        int percent = -1;
+        int r = found ? readVolume(&percent) : DDC_IO_ERROR;
+        NSString *name = gName;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            // 指令发得出去就算连上：有些显示器能听指令，但不回答
+            self->_connected = found && r != DDC_IO_ERROR && r != DDC_UNSUPPORTED;
+            self->_found = found;
+            self->_reply = r;
+            if (name && ![name isEqualToString:self->_name]) {
+                self->_name = name;
+                self->_hw = -1;
+                hw_floor = [self floorForMonitor:name];
+            }
+            if (r == DDC_OK && edits == self->_edits) [self adoptHardware:percent];
+            [self reconcile:find];
+            [self updateUI];
+        });
+    });
+}
+
+// 显示器报告的音量和我们以为的不一样，说明你用摇杆调过，以显示器为准
+- (void)adoptHardware:(int)hw {
+    _hw = hw;
+    if (!_soft) { _volume = hw; return; }
+    if (hw == soft_hardware(_volume)) return;
+    _volume = soft_from_hardware(hw);
+    atomic_store(&gGain, 1.0f);
+}
+
+- (void)setVolume:(int)percent showHUD:(BOOL)hud {
+    _volume = MAX(0, MIN(100, percent));
+    _edits++;
+    [NSUserDefaults.standardUserDefaults setInteger:_volume forKey:_soft ? kSoftVolume : kSavedVolume];
+    [self updateUI];
+    if (hud) [self flashHUD];
+    if (_soft) atomic_store(&gGain, soft_gain(_volume));
+    [self sendHardware:_soft ? soft_hardware(_volume) : _volume];
+}
+
+- (void)sendHardware:(int)hw {
+    if (hw == _hw) return;
+    _hw = hw;
+    // 快速拖动时只发送最新的值，不让指令排队
+    atomic_store(&gTarget, hw);
+    dispatch_async(gQueue, ^{
+        int target = atomic_exchange(&gTarget, -1);
+        if (target < 0 || writeVolume(target)) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self->_connected = NO;
+            self->_hw = -1;
+            self->_reply = DDC_IO_ERROR;
+            [self updateUI];
+        });
+    });
+}
+
+- (void)toggleMute:(id)sender {
+    [self toggleMuteShowingHUD:NO];
+}
+
+- (void)toggleMuteShowingHUD:(BOOL)hud {
+    if (_volume > 0) {
+        _beforeMute = _volume;
+        [self setVolume:0 showHUD:hud];
+    } else {
+        [self setVolume:_beforeMute showHUD:hud];
+    }
+}
+
+// ---- 低音量细调
+
+- (BOOL)fineEnabled {
+    return ![NSUserDefaults.standardUserDefaults boolForKey:kFineOff];
+}
+
+- (void)requestAudioPermission {
+    tccRequest(AUDIO_SERVICE, NULL, ^(BOOL granted) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self->_perm = audioPermission();
+            [self reconcile:NO];
+            [self updateUI];
+        });
+    });
+}
+
+- (void)toggleFine:(id)sender {
+    _perm = audioPermission();
+    if ([self fineEnabled] && (_perm == PERM_UNKNOWN || _perm == PERM_DENIED)) {
+        [self showSettings:nil];
+        return;
+    }
+    [NSUserDefaults.standardUserDefaults setBool:[self fineEnabled] forKey:kFineOff];
+    _tapError = nil;
+    [self reconcile:NO];
+    [self updateUI];
+}
+
+// 滑块在 50% 时显示器停在多少。喇叭偏响的显示器要小一些，可以在设置里改
+- (int)floorForMonitor:(NSString *)name {
+    NSNumber *chosen = [NSUserDefaults.standardUserDefaults objectForKey:kFloor];
+    if (chosen) return MAX(1, MIN(50, chosen.intValue));
+    return [name containsString:@"S2725QS"] ? 4 : 10;
+}
+
+static const int kLoudness[] = { 2, 4, 10, 18, 30 };
+
+- (void)loudnessChosen:(NSSegmentedControl *)control {
+    hw_floor = kLoudness[MAX(0, MIN(4, control.selectedSegment))];
+    [NSUserDefaults.standardUserDefaults setInteger:hw_floor forKey:kFloor];
+    if (_soft) [self setVolume:_volume showHUD:NO];
+}
+
+- (NSInteger)loudnessIndex {
+    NSInteger best = 0;
+    for (NSInteger i = 1; i < 5; i++) if (abs(kLoudness[i] - hw_floor) < abs(kLoudness[best] - hw_floor)) best = i;
+    return best;
+}
+
+// 根据当前状况决定要不要接管声音；force 表示即使状况没变也重新启动一次
+- (void)reconcile:(BOOL)force {
+    BOOL want = [self fineEnabled] && _connected && _outputIsMonitor && !_screensAsleep &&
+                _perm == PERM_GRANTED;
+    if (want == _tapWanted && !(force && want)) return;
+    _tapWanted = want;
+    _tapError = nil;
+    NSUInteger generation = ++_tapGeneration;
+    if (_soft && !want) [self leaveSoft];        // 只是重启的话，滑块保持不动
+    if (want) atomic_store(&gGain, soft_gain(_soft ? _volume : [self softPlan]));
+
+    AudioDeviceID dev = _output;
+    dispatch_async(gAudioQueue, ^{
+        tapStop();
+        if (!want) return;
+        OSStatus err = noErr;
+        int step = tapStart(dev, &err);
+        if (step) tapStop();
+        double rate = nominalRate(dev);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (generation != self->_tapGeneration) return;
+            if (step) {
+                if (self->_soft) [self leaveSoft];
+                self->_tapError = [NSString stringWithFormat:@"启动失败（步骤 %d，错误 %d）", step, (int)err];
+            } else {
+                self->_tapRate = rate;
+                if (!self->_soft) [self enterSoft];
+            }
+            [self updateUI];
+        });
+    });
+}
+
+- (int)softPlan {
+    NSNumber *saved = [NSUserDefaults.standardUserDefaults objectForKey:kSoftVolume];
+    int x = saved ? MAX(0, MIN(100, saved.intValue)) : 20;
+    if (_hw < 0) return x;
+    return saved && soft_hardware(x) == _hw ? x : soft_from_hardware(_hw);
+}
+
+- (void)enterSoft {
+    int x = [self softPlan];
+    _soft = YES;
+    _beforeMute = soft_from_hardware(_beforeMute);
+    [self setVolume:x showHUD:NO];
+}
+
+- (void)leaveSoft {
+    _soft = NO;
+    _beforeMute = soft_hardware(_beforeMute);
+    if (_hw >= 0) _volume = _hw;
+}
+
+// ---- 键盘音量键
+
+- (void)watchAudioOutput {
+    _output = defaultOutput();
+    _outputIsMonitor = outputIsMonitor();
+    AudioObjectPropertyAddress a = { kAudioHardwarePropertyDefaultOutputDevice,
+                                     kAudioObjectPropertyScopeGlobal, 0 };
+    AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject, &a, dispatch_get_main_queue(),
+        ^(UInt32 count, const AudioObjectPropertyAddress *changed) {
+            BOOL moved = self->_output != defaultOutput();
+            self->_output = defaultOutput();
+            self->_outputIsMonitor = outputIsMonitor();
+            if (moved && self->_outputIsMonitor) [self rescan:nil];   // 可能换到了另一台显示器
+            else [self reconcile:NO];
+            [self updateUI];
+        });
+    // 显示器换了采样率（比如切换分辨率之后），音频处理要跟着重新启动
+    [NSTimer scheduledTimerWithTimeInterval:5 target:self selector:@selector(checkRate) userInfo:nil repeats:YES];
+}
+
+- (void)checkRate {
+    if (!_soft) return;
+    double rate = nominalRate(_output);
+    if (rate > 0 && rate != _tapRate) [self reconcile:YES];
+}
+
+- (void)installKeyTap {
+    if (_tap || !AXIsProcessTrusted()) return;
+    _tap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault,
+                            CGEventMaskBit(NSEventTypeSystemDefined), onSystemKey, (__bridge void *)self);
+    if (!_tap) return;
+    CFRunLoopSourceRef source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, _tap, 0);
+    CFRunLoopAddSource(CFRunLoopGetMain(), source, kCFRunLoopCommonModes);
+    CFRelease(source);
+    [self updateUI];
+}
+
+- (void)reenableTap {
+    if (_tap) CGEventTapEnable(_tap, true);
+}
+
+// 返回 YES 表示这个按键由我们处理，不再交给系统
+- (BOOL)handleSystemKey:(NSEvent *)e {
+    if (e.type != NSEventTypeSystemDefined || e.subtype != 8) return NO;
+    int key = (int)((e.data1 & 0xFFFF0000) >> 16);
+    BOOL down = ((e.data1 & 0xFF00) >> 8) == 0x0A;
+    BOOL repeat = (e.data1 & 0x1) != 0;
+    enum { KEY_UP = 0, KEY_DOWN = 1, KEY_MUTE = 7 };
+    if (key != KEY_UP && key != KEY_DOWN && key != KEY_MUTE) return NO;
+    // 声音走耳机、音箱等其他设备时，音量键照常归系统管
+    if (!_outputIsMonitor || !_connected) return NO;
+    if (!down) return YES;
+
+    NSEventModifierFlags fine = NSEventModifierFlagShift | NSEventModifierFlagOption;
+    int step = (e.modifierFlags & fine) == fine ? 1 : 5;      // Shift+Option 微调，每次 1%
+    if (key == KEY_MUTE) {
+        if (!repeat) [self toggleMuteShowingHUD:YES];
+    } else {
+        [self setVolume:_volume + (key == KEY_UP ? step : -step) showHUD:YES];
+    }
+    return YES;
+}
+
+// ---- 屏幕提示
+
+- (void)buildHUD {
+    NSRect frame = NSMakeRect(0, 0, 268, 60);
+    _hud = [[NSPanel alloc] initWithContentRect:frame
+                styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+                  backing:NSBackingStoreBuffered defer:YES];
+    _hud.level = NSStatusWindowLevel;
+    _hud.opaque = NO;
+    _hud.backgroundColor = NSColor.clearColor;
+    _hud.ignoresMouseEvents = YES;
+    _hud.hidesOnDeactivate = NO;
+    _hud.releasedWhenClosed = NO;
+    _hud.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
+                              NSWindowCollectionBehaviorFullScreenAuxiliary;
+
+    NSVisualEffectView *glass = [[NSVisualEffectView alloc] initWithFrame:frame];
+    glass.material = NSVisualEffectMaterialPopover;
+    glass.state = NSVisualEffectStateActive;
+    glass.wantsLayer = YES;
+    glass.layer.cornerRadius = 30;
+    glass.layer.masksToBounds = YES;
+
+    _hudIcon = [[NSImageView alloc] initWithFrame:NSMakeRect(18, 18, 26, 24)];
+    _hudIcon.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:16 weight:NSFontWeightMedium];
+    _hudIcon.contentTintColor = NSColor.labelColor;
+    _hudBars = [[MVBars alloc] initWithFrame:NSMakeRect(58, 16, 136, 28)];
+    _hudBars.count = 20;
+    _hudBars.barWidth = 4;
+    _hudBars.lowest = 5;
+    _hudBars.active = YES;
+    _hudText = addLabel(glass, @"", NSMakeRect(200, 19, 50, 22), 17, NSFontWeightSemibold, NSColor.labelColor);
+    _hudText.alignment = NSTextAlignmentRight;
+    [glass addSubview:_hudIcon];
+    [glass addSubview:_hudBars];
+    _hud.contentView = glass;
+}
+
+- (void)updateHUD {
+    _hudIcon.image = [NSImage imageWithSystemSymbolName:[self speakerSymbol] accessibilityDescription:nil];
+    _hudBars.value = _volume;
+    _hudText.font = _volume == 0 ? [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold]
+                                 : [NSFont monospacedDigitSystemFontOfSize:17 weight:NSFontWeightSemibold];
+    _hudText.stringValue = _volume == 0 ? @"静音" : [NSString stringWithFormat:@"%d", _volume];
+    [_hudText setFrameOrigin:NSMakePoint(200, _volume == 0 ? 16 : 18)];
+}
+
+- (void)flashHUD {
+    if (_panel.shown) return;          // 面板开着时已经能看到变化
+    [self updateHUD];
+    NSRect screen = NSScreen.mainScreen.visibleFrame;
+    [_hud setFrameOrigin:NSMakePoint(NSMidX(screen) - 134, NSMinY(screen) + 90)];
+    [_hud orderFrontRegardless];
+
+    NSUInteger token = ++_hudToken;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1200 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        if (token == self->_hudToken) [self->_hud orderOut:nil];
+    });
+}
+
+// ---- 登录时启动
+
+// 早期的脚本版用的是另一种自动启动方式，换成系统标准的“登录项”
+- (void)migrateOldLoginItem {
+    NSString *old = [NSHomeDirectory() stringByAppendingPathComponent:
+                     @"Library/LaunchAgents/local.monitor-volume.plist"];
+    if (![NSFileManager.defaultManager fileExistsAtPath:old]) return;
+    [NSFileManager.defaultManager removeItemAtPath:old error:NULL];
+    [SMAppService.mainAppService registerAndReturnError:NULL];
+}
+
+- (NSControlStateValue)loginState {
+    return SMAppService.mainAppService.status == SMAppServiceStatusEnabled ? NSControlStateValueOn
+                                                                           : NSControlStateValueOff;
+}
+
+- (void)toggleLogin:(id)sender {
+    SMAppService *service = SMAppService.mainAppService;
+    if (service.status == SMAppServiceStatusEnabled) {
+        [service unregisterAndReturnError:NULL];
+    } else if (![service registerAndReturnError:NULL] || service.status == SMAppServiceStatusRequiresApproval) {
+        [SMAppService openSystemSettingsLoginItems];      // 被你在系统设置里关掉过，要在那里重新打开
+    }
+    [self updateUI];
+}
+
+// ---- 设置窗口
+
+- (void)buildSettings {
+    CGFloat w = 500, h = 556;
+    _window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, w, h)
+                    styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskFullSizeContentView
+                      backing:NSBackingStoreBuffered defer:NO];
+    _window.title = [appName() stringByAppendingString:@" 设置"];
+    _window.titleVisibility = NSWindowTitleHidden;
+    _window.titlebarAppearsTransparent = YES;
+    _window.movableByWindowBackground = YES;
+    _window.releasedWhenClosed = NO;
+    _window.delegate = self;
+
+    MVCanvas *root = [[MVCanvas alloc] initWithFrame:NSMakeRect(0, 0, w, h)];
+    root.fill = windowFill();
+    _window.contentView = root;
+    NSColor *gray = NSColor.secondaryLabelColor;
+
+    NSImageView *icon = [[NSImageView alloc] initWithFrame:NSMakeRect(24, 40, 68, 68)];
+    icon.image = NSApp.applicationIconImage;
+    icon.imageScaling = NSImageScaleProportionallyUpOrDown;
+    [root addSubview:icon];
+    _headline = addLabel(root, @"", NSMakeRect(102, 48, 370, 28), 20, NSFontWeightSemibold, NSColor.labelColor);
+    _subline = addLabel(root, @"", NSMakeRect(102, 78, 370, 20), 13, NSFontWeightRegular, gray);
+
+    MVCard *steps = [[MVCard alloc] initWithFrame:NSMakeRect(28, 124, 444, 210)];
+    steps.fill = cardFill();
+    steps.radius = 14;
+    steps.outlined = YES;
+    steps.lines = @[ [NSValue valueWithRect:NSMakeRect(54, 70, 389, 1)], [NSValue valueWithRect:NSMakeRect(54, 140, 389, 1)] ];
+    [root addSubview:steps];
+    _stepMonitor = [MVStep stepIn:steps top:0 number:1 title:@"连接显示器" target:self action:@selector(monitorButton:)];
+    _stepAudio = [MVStep stepIn:steps top:70 number:2 title:@"允许低音量细调" target:self action:@selector(audioButton:)];
+    _stepKeys = [MVStep stepIn:steps top:140 number:3 title:@"启用键盘音量键" target:self action:@selector(keysButton:)];
+
+    MVCard *options = [[MVCard alloc] initWithFrame:NSMakeRect(28, 352, 444, 136)];
+    options.fill = cardFill();
+    options.radius = 14;
+    options.outlined = YES;
+    options.lines = @[ [NSValue valueWithRect:NSMakeRect(16, 52, 427, 1)] ];
+    [root addSubview:options];
+    addLabel(options, @"登录时自动启动", NSMakeRect(14, 17, 260, 18), 13.5, NSFontWeightMedium, NSColor.labelColor);
+    _loginSwitch = [MVSwitch switchIn:options at:NSMakePoint(384, 13) label:@"登录时自动启动"
+                               target:self action:@selector(toggleLogin:)];
+    addLabel(options, @"整体响度", NSMakeRect(14, 66, 100, 18), 13.5, NSFontWeightMedium, NSColor.labelColor);
+    NSTextField *hint = addLabel(options, @"选到音量在一半时听着刚好", NSMakeRect(180, 67, 250, 16), 12,
+                                 NSFontWeightRegular, gray);
+    hint.alignment = NSTextAlignmentRight;
+    _loudness = [NSSegmentedControl segmentedControlWithLabels:@[ @"很轻", @"轻", @"标准", @"响", @"很响" ]
+                    trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(loudnessChosen:)];
+    _loudness.segmentDistribution = NSSegmentDistributionFillEqually;
+    _loudness.frame = NSMakeRect(14, 94, 416, 28);
+    [options addSubview:_loudness];
+
+    _conflict = addLabel(root, @"", NSMakeRect(28, 502, 330, 34), 12, NSFontWeightRegular, tone(0x9A5B00, 1, 0xFFC45C, 1));
+    MVButton *done = [MVButton buttonIn:root frame:NSMakeRect(380, 504, 92, 32) target:_window action:@selector(performClose:)];
+    done.fill = primaryFill();
+    done.ink = primaryInk();
+    [done setText:@"完成"];
+    done.keyEquivalent = @"\r";
+    [_window center];
+}
+
+- (void)showSettings:(id)sender {
+    if (!_window) [self buildSettings];
+    [_window makeKeyAndOrderFront:nil];
+    [_window orderFrontRegardless];
+    [NSApp activate];
+    [self startPolling];
+    [self updateUI];
+}
+
+- (void)windowWillClose:(NSNotification *)note {
+    [NSUserDefaults.standardUserDefaults setBool:YES forKey:kSetupDone];
+}
+
+- (void)updateSettings {
+    NSString *app = appName();
+
+    if (!_found) {
+        [_stepMonitor setDone:NO detail:@"没有找到外接显示器。请确认线已插好、屏幕已点亮。用了扩展坞的话，换成直连再试。"
+                       button:@"重新检测"];
+    } else if (_reply == DDC_UNSUPPORTED) {
+        [_stepMonitor setDone:NO detail:[NSString stringWithFormat:@"%@ 不支持用指令调音量，%@ 对它不起作用。", _name, app]
+                       button:@"重新检测"];
+    } else if (!_connected) {
+        [_stepMonitor setDone:NO detail:[NSString stringWithFormat:
+            @"%@ 没有响应。请在显示器自带的菜单里打开 DDC/CI，再重新检测。", _name] button:@"重新检测"];
+    } else if (!_outputIsMonitor) {
+        [_stepMonitor setDone:NO detail:[NSString stringWithFormat:
+            @"声音正从“%@”播放。请把声音输出改成 %@。", outputName(), _name] button:@"声音设置"];
+    } else {
+        [_stepMonitor setDone:YES detail:_name button:nil];
+    }
+
+    BOOL skipped = NO;
+    if (_perm == PERM_UNAVAILABLE) {
+        skipped = YES;
+        [_stepAudio setDone:NO detail:@"这个系统不支持。音量仍然可以调，只是低音量段可能偏响。" button:nil];
+    } else if (![self fineEnabled]) {
+        skipped = YES;
+        [_stepAudio setDone:NO detail:@"已经关闭，可以在菜单栏面板里重新打开。" button:nil];
+    } else if (_perm == PERM_GRANTED) {
+        [_stepAudio setDone:_tapError == nil detail:_tapError ?: @"声音只在内存里调小，不录制、不保存、不上传。"
+                     button:_tapError ? @"重试" : nil];
+    } else if (_perm == PERM_DENIED) {
+        [_stepAudio setDone:NO detail:[NSString stringWithFormat:
+            @"请在“录屏与系统录音”里打开 %@。声音只在内存里调小，不录制。", app] button:@"打开设置"];
+    } else {
+        [_stepAudio setDone:NO detail:@"系统会问能不能录制系统音频。声音只在内存里调小，不录制、不保存、不上传。"
+                     button:@"允许"];
+    }
+
+    BOOL keys = [self keysEnabled];
+    [_stepKeys setDone:keys detail:keys ? @"按住 Shift + Option 再按音量键，每次只变 1%。"
+        : [NSString stringWithFormat:@"在“辅助功能”里打开 %@。开着却没生效，就用“−”删掉再添加。", app]
+                button:keys ? nil : @"打开设置"];
+
+    // 第一个没完成的就是现在要做的；其余的先放着
+    int left = 0;
+    for (MVStep *step in @[ _stepMonitor, _stepAudio, _stepKeys ]) {
+        BOOL pending = !step.done && !(step == _stepAudio && skipped);
+        [step setCurrent:pending && left == 0];
+        left += pending;
+    }
+    NSString *headline = @"都设置好了";
+    if (left == 1) headline = @"还差一步就能用";
+    if (left == 2) headline = @"还差两步就能用";
+    if (left == 3) headline = @"三步就能用";
+    _headline.stringValue = headline;
+    _subline.stringValue = left ? @"之后点菜单栏的图标，或直接按键盘音量键。" : @"点菜单栏的图标，或直接按键盘音量键。";
+
+    _loginSwitch.state = [self loginState];
+    _loginSwitch.needsDisplay = YES;
+    _loudness.selectedSegment = [self loudnessIndex];
+
+    NSString *other = nil;
+    for (NSRunningApplication *a in NSWorkspace.sharedWorkspace.runningApplications) {
+        if ([@[ @"BetterDisplay", @"MonitorControl", @"Lunar" ] containsObject:a.localizedName ?: @""]) other = a.localizedName;
+    }
+    _conflict.stringValue = other
+        ? [NSString stringWithFormat:@"%@ 正在运行，两个软件会抢音量键，请只保留一个。", other] : @"";
+}
+
+- (void)openURL:(NSString *)url {
+    [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:url]];
+}
+
+- (void)monitorButton:(id)sender {
+    if (_connected && !_outputIsMonitor) [self openURL:@"x-apple.systempreferences:com.apple.Sound-Settings.extension"];
+    else [self rescan:nil];
+}
+
+- (void)audioButton:(id)sender {
+    if (_perm == PERM_UNKNOWN) [self requestAudioPermission];
+    else if (_perm == PERM_DENIED) [self openURL:@"x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"];
+    else [self rescan:nil];
+}
+
+- (void)keysButton:(id)sender {
+    // 第一次由系统弹窗引导，同时把本程序加进“辅助功能”的列表；以后直接打开设置
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    if (![defaults boolForKey:kAskedKeys]) {
+        [defaults setBool:YES forKey:kAskedKeys];
+        NSDictionary *ask = @{ (__bridge NSString *)kAXTrustedCheckOptionPrompt: @YES };
+        AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)ask);
+    } else {
+        [self openURL:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"];
+    }
+}
+
+- (void)showAbout:(id)sender {
+    [NSApp activate];
+    [NSApp orderFrontStandardAboutPanel:nil];
+}
+
+// ---- 界面截图：不需要显示器，用来在编译后检查界面，也用在说明文档里
+
+- (void)save:(NSView *)view background:(NSColor *)background dark:(BOOL)dark to:(NSString *)path {
+    NSSize size = view.bounds.size;
+    NSAppearance *look = [NSAppearance appearanceNamed:dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
+    NSWindow *stage = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, size.width, size.height)
+                          styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+    stage.releasedWhenClosed = NO;
+    stage.appearance = look;
+    MVCanvas *paper = [[MVCanvas alloc] initWithFrame:view.bounds];
+    paper.fill = background;
+    stage.contentView = paper;
+    [paper addSubview:view];
+    [view setFrameOrigin:NSZeroPoint];
+    [paper layoutSubtreeIfNeeded];
+
+    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL
+        pixelsWide:(NSInteger)size.width * 2 pixelsHigh:(NSInteger)size.height * 2 bitsPerSample:8 samplesPerPixel:4
+        hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
+    rep.size = size;
+    [paper cacheDisplayInRect:paper.bounds toBitmapImageRep:rep];
+    [[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:path atomically:YES];
+    [view removeFromSuperview];
+}
+
+- (void)writeSnapshotsTo:(NSString *)folder {
+    [NSFileManager.defaultManager createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:NULL];
+    _sampling = _found = _connected = _outputIsMonitor = YES;
+    _name = @"DELL S2725QS";
+    _reply = DDC_OK;
+    _perm = PERM_GRANTED;
+    _volume = 18;
+    hw_floor = 4;
+    [self buildPanel];
+    [self buildHUD];
+    [self buildSettings];
+    NSView *settings = _window.contentView, *hud = _hud.contentView;     // 截图时会离开原来的窗口，先记下来
+    for (int dark = 0; dark < 2; dark++) {
+        NSString *suffix = dark ? @"dark" : @"light";
+        NSString *(^file)(NSString *) = ^(NSString *name) {
+            return [folder stringByAppendingPathComponent:[NSString stringWithFormat:@"%@-%@.png", name, suffix]];
+        };
+        NSColor *panelColor = dark ? hexColor(0x212B2D, 1) : hexColor(0xFBFCFC, 1);
+        _volume = 18;
+        _outputIsMonitor = YES;
+        _perm = PERM_GRANTED;
+        [self updateUI];
+        [self save:_panelView background:panelColor dark:dark to:file(@"panel")];
+        [self save:settings background:nil dark:dark to:file(@"settings")];
+
+        _volume = 0;
+        _outputIsMonitor = NO;
+        _perm = PERM_UNKNOWN;
+        [self updateUI];
+        [self save:_panelView background:panelColor dark:dark to:file(@"panel-notice")];
+        [self save:settings background:nil dark:dark to:file(@"settings-setup")];
+
+        _volume = 35;
+        [self updateHUD];
+        [self save:hud background:panelColor dark:dark to:file(@"hud")];
+    }
+}
+
+@end
+
+static CGEventRef onSystemKey(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *info) {
+    MVApp *app = (__bridge MVApp *)info;
+    if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        [app reenableTap];
+        return event;
+    }
+    if ((NSUInteger)type != NSEventTypeSystemDefined) return event;
+    @autoreleasepool {
+        NSEvent *e = [NSEvent eventWithCGEvent:event];
+        return (e && [app handleSystemKey:e]) ? NULL : event;
+    }
+}
+
+// 新打开的取代正在运行的旧版本，这样直接覆盖安装就能完成升级
+static void replaceRunningCopies(NSString *bundleID) {
+    for (NSRunningApplication *old in [NSRunningApplication runningApplicationsWithBundleIdentifier:bundleID]) {
+        pid_t pid = old.processIdentifier;
+        if (pid == getpid() || pid <= 0) continue;
+        [old terminate];
+        for (int i = 0; i < 30 && kill(pid, 0) == 0; i++) usleep(100000);
+        if (kill(pid, 0) == 0) [old forceTerminate];
+    }
+}
+
+int main(int argc, const char *argv[]) {
+    @autoreleasepool {
+        gQueue = dispatch_queue_create("local.monitor-volume.ddc", DISPATCH_QUEUE_SERIAL);
+        gAudioQueue = dispatch_queue_create("local.monitor-volume.audio", DISPATCH_QUEUE_SERIAL);
+        loadTCC();
+        if (!loadPrivateAPI()) {
+            fprintf(stderr, "这个版本的 macOS 上找不到所需的系统接口。\n");
+            return 6;
+        }
+        if (argc > 1 && strcmp(argv[1], "--diagnose") == 0) return diagnose();
+
+        if (argc > 2 && strcmp(argv[1], "--snapshot") == 0) {
+            [NSApplication sharedApplication];
+            [[[MVApp alloc] init] writeSnapshotsTo:[NSString stringWithUTF8String:argv[2]]];
+            return 0;
+        }
+
+        NSString *bundleID = NSBundle.mainBundle.bundleIdentifier;
+        if (bundleID) replaceRunningCopies(bundleID);
+
+        NSApplication *app = NSApplication.sharedApplication;
+        static MVApp *delegate;
+        delegate = [[MVApp alloc] init];
+        app.delegate = delegate;
+        [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        [app run];
+    }
+    return 0;
+}
