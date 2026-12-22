@@ -304,7 +304,8 @@ static double stroke_distance(const stroke_point *p, int n, double x, double y) 
 // 把文字写进点阵：goal 里每个点 0–1，表示它有多属于笔画。cx、cy 是文字中心，h 是字高
 static void dots_spell(const char *text, float *goal, int cols, int rows, double cellW, double cellH,
                        double cx, double cy, double h) {
-    double scale = h / 1.5, gap = 0.12, total = 0;
+    // 点越粗，字与字之间要留得越开，不然会粘在一起
+    double scale = h / 1.5, gap = 0.12 + (scale > 0 ? 0.9 * fmin(cellW, cellH) / scale : 0), total = 0;
     int count = (int)strlen(text);
     memset(goal, 0, sizeof(float) * (size_t)cols * (size_t)rows);
     if (!count || scale <= 0) return;

@@ -942,6 +942,7 @@ static const int kLoudness[] = { 2, 4, 10, 18, 30 };
     _hudDots.cell = 7;
     _hudDots.textHeight = 0.66;
     _hudDots.source = NSMakePoint(0.5, 0.5);
+    _hudDots.hush = @[ [NSValue valueWithRect:NSMakeRect(0.32, 0.1, 0.36, 0.8)] ];
     _hudDots.wantsLayer = YES;
     _hudDots.layer.cornerRadius = 56;
     _hudDots.layer.masksToBounds = YES;
@@ -1121,7 +1122,11 @@ static const int kLoudness[] = { 2, 4, 10, 18, 30 };
     }
 
     _headline.stringValue = title;
-    _detail.stringValue = text;
+    NSMutableParagraphStyle *airy = [[NSMutableParagraphStyle alloc] init];
+    airy.lineSpacing = 6;
+    _detail.attributedStringValue = [[NSAttributedString alloc] initWithString:text attributes:@{
+        NSFontAttributeName: [NSFont systemFontOfSize:16], NSForegroundColorAttributeName: inkColor(),
+        NSParagraphStyleAttributeName: airy }];
     _detail.hidden = step == STEP_DONE;
     _options.hidden = step != STEP_DONE;
     [_primary setText:button];

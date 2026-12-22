@@ -1,6 +1,13 @@
 # MonitorVolume
 
-让 Mac 的键盘音量键和菜单栏滑块，控制外接显示器的音量。
+让 Mac 的键盘音量键和菜单栏面板，控制外接显示器的音量。
+
+<p>
+<img src="https://raw.githubusercontent.com/greek-zzf/MonitorVolume/screenshots/panel-18-light.png" width="270" alt="音量 18，画面是安静的深青色">
+<img src="https://raw.githubusercontent.com/greek-zzf/MonitorVolume/screenshots/panel-100-light.png" width="270" alt="音量 100，画面变成朱红，点阵在震动">
+</p>
+
+面板上的数字由一片点阵组成：越响颜色越烫、波纹越大。在上面左右拖，就能调音量。
 
 用 HDMI 或 DisplayPort 接显示器时，macOS 的音量会变灰、停在最大。这个小软件解决两件事：
 
@@ -42,8 +49,8 @@ bash build.sh
 
 ## 目录
 
-- `Sources/core.h`：DDC/CI 协议、音量换算、声音处理，可以单独测试
-- `Sources/ui.h`：界面零件，包括颜色、音量阶梯、按钮和开关
+- `Sources/core.h`：DDC/CI 协议、音量换算、声音处理、点阵算法，可以单独测试
+- `Sources/ui.h`：界面零件，包括颜色、声音点阵、按钮和开关
 - `Sources/main.m`：菜单栏面板、设置窗口、键盘音量键、显示器识别
 - `Tests/core_test.c`：核心逻辑的测试，编译时自动运行
 

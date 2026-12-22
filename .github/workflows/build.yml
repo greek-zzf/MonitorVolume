@@ -58,4 +58,9 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/*.dmg --generate-notes || gh release view "$GITHUB_REF_NAME"
+        run: |
+          # 带连字符的版本（比如 v1.0.0-beta.1）是测试版，不会出现在“最新版本”里
+          extra=""
+          case "$GITHUB_REF_NAME" in *-*) extra="--prerelease" ;; esac
+          gh release create "$GITHUB_REF_NAME" dist/*.dmg --title "$GITHUB_REF_NAME" --generate-notes $extra \
+            || gh release view "$GITHUB_REF_NAME"
