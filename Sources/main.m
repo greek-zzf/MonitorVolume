@@ -1301,17 +1301,22 @@ int main(int argc, const char *argv[]) {
         gQueue = dispatch_queue_create("local.monitor-volume.ddc", DISPATCH_QUEUE_SERIAL);
         gAudioQueue = dispatch_queue_create("local.monitor-volume.audio", DISPATCH_QUEUE_SERIAL);
         loadTCC();
-        if (!loadPrivateAPI()) {
-            fprintf(stderr, "这个版本的 macOS 上找不到所需的系统接口。\n");
-            return 6;
-        }
-        if (argc > 1 && strcmp(argv[1], "--diagnose") == 0) return diagnose();
-
         if (argc > 2 && strcmp(argv[1], "--snapshot") == 0) {
             [NSApplication sharedApplication];
             [[[MVApp alloc] init] writeSnapshotsTo:[NSString stringWithUTF8String:argv[2]]];
             return 0;
         }
+        if (!loadPrivateAPI()) {
+            fprintf(stderr, "这台 Mac 上找不到所需的系统接口。\n");
+            if (argc > 1) return 6;
+            [NSApplication sharedApplication];
+            NSAlert *alert = [[NSAlert alloc] init];
+            alert.messageText = @"这台 Mac 暂时用不了";
+            alert.informativeText = [NSString stringWithFormat:@"%@ 需要 Apple 芯片的 Mac。如果刚升级过 macOS，请看看有没有新版本。", appName()];
+            [alert runModal];
+            return 6;
+        }
+        if (argc > 1 && strcmp(argv[1], "--diagnose") == 0) return diagnose();
 
         NSString *bundleID = NSBundle.mainBundle.bundleIdentifier;
         if (bundleID) replaceRunningCopies(bundleID);

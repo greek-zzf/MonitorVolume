@@ -11,33 +11,40 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Apple 芯片的机器有时要排很久的队，Intel 机器作为备用；两边打出来的都是 Apple 芯片版
+        os: [macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
-      - name: 编译并打包
-        run: bash build.sh
-      - name: 确认程序能运行
+      - name: 编译，确认能运行，导出界面截图
         run: |
           source ./config.sh
-          # 云端的 Mac 没有外接显示器，返回 2（没找到显示器）就是正常的
+          ARCHS="$(uname -m)" bash build.sh
+          APP="build/${APP_NAME}.app/Contents/MacOS/${APP_NAME}"
+          # 云端的 Mac 没有外接显示器，返回 2（没找到显示器）就是正常的；Intel 上没有相关接口，返回 6
           set +e
-          "build/${APP_NAME}.app/Contents/MacOS/${APP_NAME}" --diagnose
+          "$APP" --diagnose
           code=$?
-          [ "$code" -eq 0 ] || [ "$code" -eq 2 ]
-      - name: 生成界面截图
+          set -e
+          [ "$code" -eq 0 ] || [ "$code" -eq 2 ] || { [ "$(uname -m)" = x86_64 ] && [ "$code" -eq 6 ]; }
+          "$APP" --snapshot "$RUNNER_TEMP/screens"
+      - name: 打包
         run: |
-          source ./config.sh
-          "build/${APP_NAME}.app/Contents/MacOS/${APP_NAME}" --snapshot build/screens
+          [ "$(uname -m)" = arm64 ] || bash build.sh
+          file build/*.app/Contents/MacOS/*
       - uses: actions/upload-artifact@v4
         with:
-          name: screens
-          path: build/screens/*.png
+          name: screens-${{ matrix.os }}
+          path: ${{ runner.temp }}/screens/*.png
       - uses: actions/upload-artifact@v4
         with:
-          name: dmg
+          name: dmg-${{ matrix.os }}
           path: dist/*.dmg
       - name: 发布到 Releases
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/*.dmg --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" dist/*.dmg --generate-notes || gh release view "$GITHUB_REF_NAME"

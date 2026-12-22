@@ -32,7 +32,8 @@ xcrun clang -std=gnu11 -Wall -o build/core_test Tests/core_test.c -framework Cor
 
 say "2/4 编译"
 mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Resources"
-xcrun clang -arch arm64 -mmacosx-version-min=14.2 -std=gnu11 -O2 -fobjc-arc -Wall \
+# 软件只支持 Apple 芯片。ARCHS 只在自动编译时用来在 Intel 机器上生成界面截图
+xcrun clang -arch "${ARCHS:-arm64}" -mmacosx-version-min=14.2 -std=gnu11 -O2 -fobjc-arc -Wall \
     -framework Cocoa -framework ApplicationServices -framework CoreAudio \
     -framework IOKit -framework QuartzCore -framework ServiceManagement \
     -o "${APP}/Contents/MacOS/${APP_NAME}" Sources/main.m
