@@ -1,4 +1,4 @@
-// 核心逻辑测试：用一台模拟显示器检查音量指令，再检查换算、声音处理和音量阶梯。
+// 核心逻辑测试：用一台模拟显示器检查音量指令，再检查换算、声音处理和声音点阵。
 // 编译时由 build.sh 自动运行，也可以单独运行：cc -o t Tests/core_test.c -lm && ./t
 #undef NDEBUG
 #include <assert.h>
@@ -163,32 +163,71 @@ static void testAudio(void) {
     freeList(in); freeList(out); freeList(split); freeList(wide); freeList(none);
 }
 
-static void testBars(void) {
-    const double width = 268, bar = 6;
+static void testColors(void) {
+    double c[3], prev[3];
+    for (int i = 0; i < 6; i++) {                           // 过渡经过的每个颜色都要准确
+        color_at(kGround, 6, kGround[i].at, c);
+        for (int k = 0; k < 3; k++) assert(fabs(c[k] - ((kGround[i].rgb >> (16 - 8 * k)) & 0xFF) / 255.0) < 0.004);
+    }
+    color_at(kGround, 6, 0, prev);
+    for (int v = 1; v <= 100; v++) {                        // 相邻音量之间颜色不能跳变
+        color_at(kGround, 6, v, c);
+        for (int k = 0; k < 3; k++) { assert(c[k] >= 0 && c[k] <= 1 && fabs(c[k] - prev[k]) < 0.16); prev[k] = c[k]; }
+        color_at(kInk, 4, v, c);
+        for (int k = 0; k < 3; k++) assert(c[k] >= 0 && c[k] <= 1);
+    }
+    color_at(kGround, 6, -5, c);
+    color_at(kGround, 6, 500, c);
+}
+
+static void testDots(void) {
+    enum { COLS = 60, ROWS = 40 };
+    static float goal[COLS * ROWS], other[COLS * ROWS];
+    const char *glyphs = "0123456789v";
+    for (const char *g = glyphs; *g; g++) {
+        char text[2] = { *g, 0 };
+        int lit = 0;
+        dots_spell(text, goal, COLS, ROWS, 1, 1, 30, 20, 30);
+        for (int k = 0; k < COLS * ROWS; k++) {
+            assert(goal[k] >= 0 && goal[k] <= 1);
+            int x = k % COLS, y = k / COLS;
+            if (goal[k] > 0.5f) { lit++; assert(x >= 14 && x <= 46 && y >= 3 && y <= 36); }     // 不能画到格外
+        }
+        assert(lit > 60 && lit < 500);
+        for (const char *h = glyphs; *h; h++) {             // 每个数字都要能区分
+            if (h == g) continue;
+            char second[2] = { *h, 0 };
+            int differ = 0;
+            dots_spell(second, other, COLS, ROWS, 1, 1, 30, 20, 30);
+            for (int k = 0; k < COLS * ROWS; k++) differ += fabsf(goal[k] - other[k]) > 0.5f;
+            assert(differ > 25);
+        }
+    }
+    dots_spell("0", goal, COLS, ROWS, 1, 1, 30, 20, 30);
+    assert(goal[20 * COLS + 30] == 0);                      // 0 的中间是空的
+    dots_spell("", goal, COLS, ROWS, 1, 1, 30, 20, 30);
+    for (int k = 0; k < COLS * ROWS; k++) assert(goal[k] == 0);
+    dots_spell("100", goal, COLS, ROWS, 1, 1, 30, 20, 22);
+
+    for (int level = 0; level <= 100; level += 5) {
+        double peak = 0;
+        for (double d = 0; d < 400; d += 1)
+            for (double time = 0; time < 5; time += 0.21) {
+                double w = dots_wave(d, 400, level, time);
+                assert(w >= 0 && w <= 1);
+                if (w > peak) peak = w;
+                for (double m = 0; m <= 1; m += 0.5) { double r = dots_radius(m, w, 0.012); assert(r >= 0.03 && r <= 0.485); }
+            }
+        assert(level ? peak > 0.02 : peak == 0);            // 静音时水面必须是平的
+    }
+
     int prev = -1;
-    for (double x = -50; x < width + 50; x += 0.5) {
-        int v = slider_value(x, width, bar / 2);
+    for (double x = -50; x < 400; x += 0.5) {
+        int v = slider_value(x, 360, 24);
         assert(v >= prev && v >= 0 && v <= 100);
         prev = v;
     }
-    assert(slider_value(-50, width, 3) == 0 && slider_value(500, width, 3) == 100 && slider_value(5, 4, 3) == 0);
-    for (int n = 2; n <= 40; n++) {
-        assert(bar_left(0, n, width, bar) == 0 && fabs(bar_left(n - 1, n, width, bar) + bar - width) < 1e-9);
-        assert(bar_height(0, n, 8, 66) == 8 && bar_height(n - 1, n, 8, 66) == 66);
-        for (int v = 0; v <= 100; v++) {
-            int lit = 0;
-            for (int i = 0; i < n; i++) {
-                if (bar_lit(i, n, v)) { assert(lit == i); lit++; }        // 点亮的一定从左边连续开始
-            }
-            assert(v == 0 ? lit == 0 : lit >= 1);
-            if (v == 100) assert(lit == n);
-        }
-        // 点在某根小条的中心，亮到的最后一根就应该是它
-        for (int i = 1; i < n; i++) {
-            int v = slider_value(bar_left(i, n, width, bar) + bar / 2, width, bar / 2);
-            assert(bar_lit(i, n, v) && (i == n - 1 || !bar_lit(i + 1, n, v)));
-        }
-    }
+    assert(slider_value(24, 360, 24) == 0 && slider_value(336, 360, 24) == 100 && slider_value(5, 4, 3) == 0);
 }
 
 int main(void) {
@@ -196,7 +235,8 @@ int main(void) {
     testEDID();
     testMapping();
     testAudio();
-    testBars();
+    testColors();
+    testDots();
     puts("    全部通过");
     return 0;
 }

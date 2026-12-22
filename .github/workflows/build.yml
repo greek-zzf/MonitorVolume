@@ -3,7 +3,7 @@ name: 打包
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: ["**"]
     tags: ["v*"]
 
 permissions:
@@ -13,7 +13,7 @@ jobs:
   build:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: 编译并打包
         run: bash build.sh
       - name: 确认程序能运行

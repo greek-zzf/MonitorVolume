@@ -1,4 +1,4 @@
-// 与系统界面无关的核心逻辑：DDC/CI 协议、音量换算、声音处理、滑块位置。
+// 与系统界面无关的核心逻辑：DDC/CI 协议、音量换算、声音处理、声音点阵。
 // 这里只有纯 C 代码，可以脱离 Mac 单独测试（见 Tests/core_test.c）。
 #ifndef MONITOR_VOLUME_CORE_H
 #define MONITOR_VOLUME_CORE_H
@@ -169,9 +169,9 @@ static void render_gain(const AudioBufferList *in, AudioBufferList *out, float f
     }
 }
 
-// ---------------------------------------------------------------- 音量阶梯
+// ---------------------------------------------------------------- 声音点阵
 
-// 横坐标换算成音量。inset 是第一个和最后一个小条的中心离边缘的距离
+// 横坐标换算成音量。两边各留一点，方便拖到 0 和 100
 static int slider_value(double x, double width, double inset) {
     double span = width - 2 * inset;
     if (span <= 0) return 0;
@@ -179,17 +179,166 @@ static int slider_value(double x, double width, double inset) {
     return v <= 0 ? 0 : v >= 100 ? 100 : (int)lround(v);
 }
 
-// 第 i 根小条（共 n 根）的左边位置、高度，以及在这个音量下要不要点亮
-static double bar_left(int i, int n, double width, double barWidth) {
-    return n > 1 ? (width - barWidth) * i / (n - 1) : 0;
+static double clampd(double v, double lo, double hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+// ---- 颜色：越响越烫。在 OKLab 里过渡，中途不会发灰
+
+typedef struct { double at; unsigned rgb; } color_stop;
+
+static const color_stop kGround[] = { {0, 0x0B1413}, {20, 0x06403D}, {50, 0x007F74}, {61, 0x5E7300}, {74, 0xB35C00}, {100, 0xD92B08} };
+static const color_stop kInk[]    = { {0, 0x4C6A65}, {12, 0x9FF3E2}, {50, 0xF1FFFB}, {100, 0xFFF3DF} };
+
+static void rgb_to_lab(unsigned rgb, double lab[3]) {
+    double c[3];
+    for (int i = 0; i < 3; i++) {
+        double v = ((rgb >> (16 - 8 * i)) & 0xFF) / 255.0;
+        c[i] = v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4);
+    }
+    double l = cbrt(0.4122214708 * c[0] + 0.5363325363 * c[1] + 0.0514459929 * c[2]);
+    double m = cbrt(0.2119034982 * c[0] + 0.6806995451 * c[1] + 0.1073969566 * c[2]);
+    double s = cbrt(0.0883024619 * c[0] + 0.2817188376 * c[1] + 0.6299787005 * c[2]);
+    lab[0] = 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s;
+    lab[1] = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s;
+    lab[2] = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s;
 }
 
-static double bar_height(int i, int n, double lowest, double highest) {
-    return n > 1 ? lowest + (highest - lowest) * pow((double)i / (n - 1), 1.35) : highest;
+static void lab_to_rgb(const double lab[3], double out[3]) {
+    double l = pow(lab[0] + 0.3963377774 * lab[1] + 0.2158037573 * lab[2], 3);
+    double m = pow(lab[0] - 0.1055613458 * lab[1] - 0.0638541728 * lab[2], 3);
+    double s = pow(lab[0] - 0.0894841775 * lab[1] - 1.2914855480 * lab[2], 3);
+    double c[3] = { 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+                   -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+                   -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s };
+    for (int i = 0; i < 3; i++) {
+        double v = clampd(c[i], 0, 1);
+        out[i] = clampd(v <= 0.0031308 ? v * 12.92 : 1.055 * pow(v, 1 / 2.4) - 0.055, 0, 1);
+    }
 }
 
-static int bar_lit(int i, int n, int value) {
-    return value > 0 && i <= (int)lround(value / 100.0 * (n - 1));
+static void color_at(const color_stop *stops, int n, double level, double out[3]) {
+    level = clampd(level, stops[0].at, stops[n - 1].at);
+    int i = 1;
+    while (i < n - 1 && level > stops[i].at) i++;
+    double a[3], b[3], mix[3], t = (level - stops[i - 1].at) / (stops[i].at - stops[i - 1].at);
+    rgb_to_lab(stops[i - 1].rgb, a);
+    rgb_to_lab(stops[i].rgb, b);
+    for (int k = 0; k < 3; k++) mix[k] = a[k] + (b[k] - a[k]) * t;
+    lab_to_rgb(mix, out);
+}
+
+// ---- 数字：自己画的笔画。宽约 1，高 1.5；'v' 是对勾
+
+typedef struct { double x, y; int start; } stroke_point;       // start 为 1 表示新的一笔
+#define GLYPH_MAX 64
+
+static int add_point(stroke_point *p, int n, double x, double y, int start) {
+    if (n < GLYPH_MAX) p[n++] = (stroke_point){ x, y, start };
+    return n;
+}
+
+static int add_arc(stroke_point *p, int n, double cx, double cy, double rx, double ry, double a0, double a1, int start) {
+    for (int i = 0; i <= 14; i++) {
+        double a = (a0 + (a1 - a0) * i / 14) * 3.14159265358979;
+        n = add_point(p, n, cx + rx * cos(a), cy + ry * sin(a), start && i == 0);
+    }
+    return n;
+}
+
+static double glyph_width(char c) { return c == '1' ? 0.62 : c == 'v' ? 1.15 : 1.0; }
+
+static int glyph_strokes(char c, stroke_point *p) {
+    int n = 0;
+    switch (c) {
+        case '0':
+            n = add_arc(p, n, 0.5, 0.5, 0.33, 0.33, 1, 2, 1);
+            n = add_arc(p, n, 0.5, 1.0, 0.33, 0.33, 0, 1, 0);
+            return add_point(p, n, 0.17, 0.5, 0);
+        case '1':
+            n = add_point(p, n, 0.12, 0.42, 1); n = add_point(p, n, 0.42, 0.17, 0);
+            return add_point(p, n, 0.42, 1.33, 0);
+        case '2':
+            n = add_arc(p, n, 0.5, 0.5, 0.33, 0.33, 1, 2.2, 1);
+            n = add_point(p, n, 0.17, 1.33, 0);
+            return add_point(p, n, 0.85, 1.33, 0);
+        case '3':
+            n = add_arc(p, n, 0.49, 0.45, 0.30, 0.28, 1.1, 2.5, 1);
+            return add_arc(p, n, 0.49, 1.03, 0.34, 0.30, -0.5, 0.9, 1);
+        case '4':
+            n = add_point(p, n, 0.60, 0.17, 1); n = add_point(p, n, 0.15, 0.98, 0); n = add_point(p, n, 0.88, 0.98, 0);
+            n = add_point(p, n, 0.66, 0.62, 1);
+            return add_point(p, n, 0.66, 1.33, 0);
+        case '5':
+            n = add_point(p, n, 0.80, 0.17, 1); n = add_point(p, n, 0.26, 0.17, 0); n = add_point(p, n, 0.20, 0.72, 0);
+            return add_arc(p, n, 0.48, 0.96, 0.35, 0.37, -0.78, 0.86, 1);
+        case '6': case '9': {
+            const double curve[6][2] = { {0.70, 0.17}, {0.50, 0.20}, {0.33, 0.33}, {0.22, 0.54}, {0.17, 0.78}, {0.17, 0.98} };
+            for (int i = 0; i < 6; i++) n = add_point(p, n, curve[i][0], curve[i][1], i == 0);
+            n = add_arc(p, n, 0.5, 0.98, 0.33, 0.35, 0, 2, 1);
+            if (c == '9') for (int i = 0; i < n; i++) { p[i].x = 1 - p[i].x; p[i].y = 1.5 - p[i].y; }
+            return n;
+        }
+        case '7':
+            n = add_point(p, n, 0.15, 0.17, 1); n = add_point(p, n, 0.85, 0.17, 0);
+            return add_point(p, n, 0.40, 1.33, 0);
+        case '8':
+            n = add_arc(p, n, 0.5, 0.46, 0.28, 0.29, 0, 2, 1);
+            return add_arc(p, n, 0.5, 1.03, 0.34, 0.30, 0, 2, 1);
+        case 'v':
+            n = add_point(p, n, 0.05, 0.85, 1); n = add_point(p, n, 0.42, 1.20, 0);
+            return add_point(p, n, 1.10, 0.40, 0);
+    }
+    return 0;
+}
+
+static double stroke_distance(const stroke_point *p, int n, double x, double y) {
+    double best = 9;
+    for (int i = 1; i < n; i++) {
+        if (p[i].start) continue;
+        double dx = p[i].x - p[i - 1].x, dy = p[i].y - p[i - 1].y, len = dx * dx + dy * dy;
+        double t = len > 0 ? clampd(((x - p[i - 1].x) * dx + (y - p[i - 1].y) * dy) / len, 0, 1) : 0;
+        best = fmin(best, hypot(x - p[i - 1].x - t * dx, y - p[i - 1].y - t * dy));
+    }
+    return best;
+}
+
+// 把文字写进点阵：goal 里每个点 0–1，表示它有多属于笔画。cx、cy 是文字中心，h 是字高
+static void dots_spell(const char *text, float *goal, int cols, int rows, double cellW, double cellH,
+                       double cx, double cy, double h) {
+    double scale = h / 1.5, gap = 0.12, total = 0;
+    int count = (int)strlen(text);
+    memset(goal, 0, sizeof(float) * (size_t)cols * (size_t)rows);
+    if (!count || scale <= 0) return;
+    for (int c = 0; c < count; c++) total += glyph_width(text[c]) + (c ? gap : 0);
+    double left = cx - total * scale / 2, top = cy - h / 2;
+    double soft = clampd(0.62 * fmin(cellW, cellH) / scale, 0.02, 0.2);
+    for (int c = 0; c < count; c++) {
+        stroke_point p[GLYPH_MAX];
+        int n = glyph_strokes(text[c], p);
+        double w = glyph_width(text[c]);
+        for (int j = 0; n && j < rows; j++) {
+            double y = ((j + 0.5) * cellH - top) / scale;
+            if (y < -0.2 || y > 1.7) continue;
+            for (int i = 0; i < cols; i++) {
+                double x = ((i + 0.5) * cellW - left) / scale;
+                if (x < -0.2 || x > w + 0.2) continue;
+                float v = (float)clampd((0.16 + soft / 2 - stroke_distance(p, n, x, y)) / soft, 0, 1);
+                if (v > goal[j * cols + i]) goal[j * cols + i] = v;
+            }
+        }
+        left += (w + gap) * scale;
+    }
+}
+
+// 从喇叭位置荡开的波纹，在距离 d 处有多强。level 0–100，span 是画面对角线
+static double dots_wave(double d, double span, double level, double time) {
+    double a = pow(level / 100, 0.8), swell = pow(level / 100, 0.42);
+    double wave = sin(d / (span * (0.2 - 0.07 * a)) * 6.28318530717959 - time * (1.6 + 5.2 * a));
+    return wave <= 0 ? 0 : wave * wave * exp(-d / (span * (0.22 + 0.7 * a))) * swell;
+}
+
+// 一个点的半径，以格子大小为 1。mask 是它属于笔画的程度，wave 是经过它的波纹
+static double dots_radius(double mask, double wave, double breathe) {
+    return clampd(0.075 + breathe + wave * 0.38 * (1 - mask * 0.55) + mask * (0.365 + 0.05 * wave), 0.03, 0.485);
 }
 
 #endif

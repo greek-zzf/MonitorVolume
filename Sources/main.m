@@ -344,6 +344,9 @@ static NSString *const kFineOff = @"fineControlOff";
 static NSString *const kFloor = @"hardwareFloor";
 static NSString *const kSetupDone = @"setupDone";
 static NSString *const kAskedKeys = @"askedAccessibility";
+static NSString *const kSkipKeys = @"skipKeys";           // 用户选了“先跳过”，不再提醒启用音量键
+
+enum { STEP_MONITOR = 0, STEP_AUDIO, STEP_KEYS, STEP_DONE };
 
 static NSString *appName(void) {
     return [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleName"] ?: @"MonitorVolume";
@@ -363,25 +366,26 @@ static CGEventRef onSystemKey(CGEventTapProxy proxy, CGEventType type, CGEventRe
     // 点图标弹出的面板
     NSPopover *_panel;
     NSTimeInterval _panelClosedAt;
-    MVCanvas *_panelView, *_panelBody;
-    NSTextField *_nameLabel, *_number, *_noticeText, *_fineNote;
-    MVCard *_notice;
+    MVCanvas *_panelView, *_panelFoot;
+    MVDots *_dots;
+    NSTextField *_nameLabel, *_moodLabel, *_noticeText, *_fineNote;
+    MVCanvas *_notice;
     MVButton *_noticeButton, *_muteButton;
-    MVBars *_bars;
     MVSwitch *_fineSwitch;
 
-    // 设置窗口
+    // 设置窗口：左边用点阵显示还剩几步，右边只讲现在要做的一件事
     NSWindow *_window;
-    NSTextField *_headline, *_subline, *_conflict;
-    MVStep *_stepMonitor, *_stepAudio, *_stepKeys;
+    MVDots *_stepDots;
+    NSTextField *_stepLeft, *_headline, *_detail, *_conflict;
+    MVButton *_primary, *_secondary;
+    MVCanvas *_options;
     MVSwitch *_loginSwitch;
-    NSSegmentedControl *_loudness;
+    NSMutableArray<MVButton *> *_loudness;
+    int _step;                  // 现在要做的是哪一步，见 STEP_…
 
     // 按音量键时的提示
     NSPanel *_hud;
-    NSImageView *_hudIcon;
-    MVBars *_hudBars;
-    NSTextField *_hudText;
+    MVDots *_hudDots;
 
     NSTimer *_permissionTimer;
     CFMachPortRef _tap;
@@ -499,36 +503,37 @@ static CGEventRef onSystemKey(CGEventTapProxy proxy, CGEventType type, CGEventRe
     [_moreMenu addItem:[NSMenuItem separatorItem]];
     [self addTo:_moreMenu title:@"退出" target:NSApp action:@selector(terminate:)];
 
-    NSColor *gray = NSColor.secondaryLabelColor;
-    _panelView = [[MVCanvas alloc] initWithFrame:NSMakeRect(0, 0, 304, 258)];
-    _nameLabel = addLabel(_panelView, @"", NSMakeRect(16, 16, 230, 18), 13, NSFontWeightSemibold, NSColor.labelColor);
-    MVButton *more = [MVButton buttonIn:_panelView frame:NSMakeRect(262, 11, 28, 28) target:self action:@selector(showMore:)];
-    [more setSymbol:@"ellipsis" size:12 label:@"更多"];
-
-    _notice = [[MVCard alloc] initWithFrame:NSMakeRect(18, 46, 268, 46)];
-    _notice.fill = noticeFill();
-    _notice.radius = 14;
-    [_panelView addSubview:_notice];
-    _noticeText = addLabel(_notice, @"", NSMakeRect(12, 14, 160, 18), 12.5, NSFontWeightMedium, noticeInk());
-    _noticeButton = [MVButton buttonIn:_notice frame:NSMakeRect(182, 9, 76, 28) target:self action:@selector(noticeClicked:)];
-    _noticeButton.fill = noticeButton();
-    _noticeButton.ink = hexColor(0x2B2006, 1);
-
-    _panelBody = [[MVCanvas alloc] initWithFrame:NSMakeRect(0, 44, 304, 214)];
-    [_panelView addSubview:_panelBody];
-    _number = addLabel(_panelBody, @"", NSMakeRect(16, 2, 190, 56), 46, NSFontWeightSemibold, NSColor.labelColor);
-    _muteButton = [MVButton buttonIn:_panelBody frame:NSMakeRect(242, 10, 44, 44) target:self action:@selector(toggleMute:)];
-    _bars = [[MVBars alloc] initWithFrame:NSMakeRect(18, 70, 268, 66)];
+    // 上面整片是点阵：既显示音量，也是滑块
+    _panelView = [[MVCanvas alloc] initWithFrame:NSMakeRect(0, 0, 360, 356)];
+    _panelView.fill = paper();
+    _dots = [[MVDots alloc] initWithFrame:NSMakeRect(0, 0, 360, 268)];
+    _dots.textCenter = NSMakePoint(0.5, 0.52);
+    _dots.hush = @[ [NSValue valueWithRect:NSMakeRect(0, 0.84, 0.32, 0.16)], [NSValue valueWithRect:NSMakeRect(0, 0, 0.55, 0.16)] ];
     __weak MVApp *app = self;
-    _bars.onChange = ^(int value) { [app setVolume:value showHUD:NO]; };
-    [_panelBody addSubview:_bars];
+    _dots.onChange = ^(int value) { [app setVolume:value showHUD:NO]; };
+    [_panelView addSubview:_dots];
+    _nameLabel = addLabel(_panelView, @"", NSMakeRect(18, 20, 270, 20), 14, NSFontWeightMedium, NSColor.whiteColor);
+    _moodLabel = addLabel(_panelView, @"", NSMakeRect(18, 228, 200, 24), 17, NSFontWeightHeavy, NSColor.whiteColor);
+    MVButton *more = [MVButton buttonIn:_panelView frame:NSMakeRect(308, 8, 44, 44) target:self action:@selector(showMore:)];
+    more.fill = NSColor.clearColor;
+    more.ink = NSColor.whiteColor;
+    [more setSymbol:@"ellipsis" size:17 label:@"更多"];
 
-    MVCard *line = [[MVCard alloc] initWithFrame:NSMakeRect(18, 150, 268, 1)];
-    line.fill = lineColor();
-    [_panelBody addSubview:line];
-    addLabel(_panelBody, @"低音量细调", NSMakeRect(16, 161, 200, 18), 13, NSFontWeightMedium, NSColor.labelColor);
-    _fineNote = addLabel(_panelBody, @"", NSMakeRect(16, 180, 222, 16), 11.5, NSFontWeightRegular, gray);
-    _fineSwitch = [MVSwitch switchIn:_panelBody at:NSMakePoint(242, 166) label:@"低音量细调"
+    _notice = [[MVCanvas alloc] initWithFrame:NSMakeRect(0, 268, 360, 52)];
+    _notice.fill = noticeFill();
+    [_panelView addSubview:_notice];
+    _noticeText = addLabel(_notice, @"", NSMakeRect(18, 17, 210, 20), 14, NSFontWeightMedium, noticeInk());
+    _noticeButton = [MVButton buttonIn:_notice frame:NSMakeRect(246, 9, 98, 34) target:self action:@selector(noticeClicked:)];
+    _noticeButton.fill = noticeInk();
+    _noticeButton.ink = noticeFill();
+
+    _panelFoot = [[MVCanvas alloc] initWithFrame:NSMakeRect(0, 268, 360, 88)];
+    [_panelView addSubview:_panelFoot];
+    _muteButton = [MVButton buttonIn:_panelFoot frame:NSMakeRect(18, 18, 52, 52) target:self action:@selector(toggleMute:)];
+    _muteButton.radius = 16;
+    addLabel(_panelFoot, @"低音量细调", NSMakeRect(82, 23, 180, 20), 15, NSFontWeightHeavy, inkColor());
+    _fineNote = addLabel(_panelFoot, @"", NSMakeRect(82, 44, 196, 18), 13, NSFontWeightRegular, quietInk());
+    _fineSwitch = [MVSwitch switchIn:_panelFoot at:NSMakePoint(282, 27) label:@"低音量细调"
                               target:self action:@selector(toggleFine:)];
 
     NSViewController *content = [[NSViewController alloc] init];
@@ -555,11 +560,12 @@ static CGEventRef onSystemKey(CGEventTapProxy proxy, CGEventType type, CGEventRe
     [NSApp activate];
     [_panel showRelativeToRect:button.bounds ofView:button preferredEdge:NSRectEdgeMinY];
     [_panelView.window makeKeyWindow];
-    [_panelView.window makeFirstResponder:_bars];
+    [_panelView.window makeFirstResponder:_dots];
+    [_dots pulseAt:NSMakePoint(0.5, 1) strength:0.8];
 }
 
 - (void)popoverDidClose:(NSNotification *)note {
-    [_bars endDrag];
+    [_dots endDrag];
     _panelClosedAt = NSProcessInfo.processInfo.systemUptime;
 }
 
@@ -574,7 +580,7 @@ static CGEventRef onSystemKey(CGEventTapProxy proxy, CGEventType type, CGEventRe
 - (void)updateUI {
     [self updateStatusIcon];
     if (_panelView) [self updatePanel];
-    if (_window.visible || _sampling) [self updateSettings];
+    if (_window && (_window.visible || _sampling)) [self updateSettings];
 }
 
 - (NSString *)speakerSymbol {
@@ -588,53 +594,57 @@ static CGEventRef onSystemKey(CGEventTapProxy proxy, CGEventType type, CGEventRe
     _item.button.appearsDisabled = !_connected;
 }
 
+// 用一句大白话说明现在有多响
+- (NSString *)mood {
+    if (!_connected) return @"";
+    if (_volume == 0) return @"静音";
+    return _volume <= 12 ? @"夜深人静" : _volume <= 34 ? @"轻轻的" : _volume <= 55 ? @"刚刚好"
+         : _volume <= 80 ? @"有点响" : @"太响了";
+}
+
 - (void)updatePanel {
     _nameLabel.stringValue = !_found ? @"没有找到外接显示器"
         : _reply == DDC_UNSUPPORTED ? [_name stringByAppendingString:@" 不支持调音量"]
-        : !_connected ? [_name stringByAppendingString:@" 没有响应"] : _name;
+        : !_connected ? [_name stringByAppendingString:@" 没有回应"] : _name;
+    _moodLabel.stringValue = [self mood];
+
+    _dots.active = _connected;
+    _dots.level = _connected ? _volume : 0;
+    _dots.text = _connected ? [NSString stringWithFormat:@"%d", _volume] : @"";
+    _dots.textHeight = _volume == 100 ? 0.44 : 0.52;
 
     // 只有需要你处理的时候才出现提醒，一次只说最要紧的一件
     NSString *notice = nil, *button = nil;
     if (!_connected) { notice = @"现在还调不了音量"; button = @"看看原因"; }
-    else if (![self keysEnabled]) { notice = @"键盘音量键还没启用"; button = @"去启用"; }
+    else if (![self keysEnabled] && ![self skippedKeys]) { notice = @"键盘音量键还没启用"; button = @"去启用"; }
     else if (!_outputIsMonitor) { notice = @"声音没从显示器播放"; button = @"去切换"; }
     _notice.hidden = notice == nil;
     _noticeText.stringValue = notice ?: @"";
     [_noticeButton setText:button ?: @""];
-    CGFloat top = notice ? 100 : 44;
-    _panelBody.frame = NSMakeRect(0, top, 304, 214);
-    NSSize size = NSMakeSize(304, top + 214);
+    CGFloat top = notice ? 320 : 268;
+    [_panelFoot setFrameOrigin:NSMakePoint(0, top)];
+    NSSize size = NSMakeSize(360, top + 88);
     if (!NSEqualSizes(_panel.contentSize, size)) {
         [_panelView setFrameSize:size];
         _panel.contentSize = size;
     }
 
-    NSMutableAttributedString *number = [[NSMutableAttributedString alloc]
-        initWithString:[NSString stringWithFormat:@"%d", _volume] attributes:@{
-            NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:46 weight:NSFontWeightSemibold],
-            NSForegroundColorAttributeName: NSColor.labelColor, NSKernAttributeName: @-1.2 }];
-    [number appendAttributedString:[[NSAttributedString alloc] initWithString:@" %" attributes:@{
-            NSFontAttributeName: [NSFont systemFontOfSize:20 weight:NSFontWeightMedium],
-            NSForegroundColorAttributeName: NSColor.secondaryLabelColor }]];
-    _number.attributedStringValue = number;
-
-    _bars.value = _volume;
-    _bars.active = _connected;
     BOOL muted = _volume == 0;
-    _muteButton.fill = muted ? NSColor.labelColor : softFill();
-    _muteButton.ink = muted ? NSColor.windowBackgroundColor : NSColor.labelColor;
-    [_muteButton setSymbol:muted ? @"speaker.slash.fill" : @"speaker.wave.2.fill" size:17
-                     label:muted ? @"取消静音" : @"静音"];
+    _muteButton.fill = muted ? inkColor() : softFill();
+    _muteButton.ink = muted ? paper() : inkColor();
+    [_muteButton setSymbol:@"speaker.slash.fill" size:20 label:muted ? @"取消静音" : @"静音"];
     _muteButton.enabled = _connected;
 
     BOOL needsPermission = _perm == PERM_DENIED || _perm == PERM_UNKNOWN;
+    BOOL fineOn = [self fineEnabled] && !needsPermission && _perm != PERM_UNAVAILABLE && !_tapError;
     _fineNote.stringValue = _perm == PERM_UNAVAILABLE ? @"这个系统不支持"
-        : [self fineEnabled] && needsPermission ? @"需要你允许一次，点开关去设置"
-        : [self fineEnabled] && _tapError ? _tapError : @"先在 Mac 里减弱，再送给显示器";
-    _fineSwitch.enabled = _perm != PERM_UNAVAILABLE;
-    _fineSwitch.state = [self fineEnabled] && !needsPermission && _perm != PERM_UNAVAILABLE && !_tapError
-                      ? NSControlStateValueOn : NSControlStateValueOff;
-    _fineSwitch.needsDisplay = YES;
+        : [self fineEnabled] && needsPermission ? @"需要你允许一次"
+        : [self fineEnabled] && _tapError ? _tapError : @"小声时更细腻";
+    [_fineSwitch show:fineOn enabled:_perm != PERM_UNAVAILABLE];
+}
+
+- (BOOL)skippedKeys {
+    return [NSUserDefaults.standardUserDefaults boolForKey:kSkipKeys];
 }
 
 - (void)noticeClicked:(id)sender {
@@ -760,7 +770,9 @@ static CGEventRef onSystemKey(CGEventTapProxy proxy, CGEventType type, CGEventRe
 
 - (void)toggleFine:(id)sender {
     _perm = audioPermission();
-    if ([self fineEnabled] && (_perm == PERM_UNKNOWN || _perm == PERM_DENIED)) {
+    if (_perm == PERM_UNKNOWN || _perm == PERM_DENIED) {
+        [NSUserDefaults.standardUserDefaults setBool:NO forKey:kFineOff];
+        [_panel performClose:nil];
         [self showSettings:nil];
         return;
     }
@@ -779,10 +791,12 @@ static CGEventRef onSystemKey(CGEventTapProxy proxy, CGEventType type, CGEventRe
 
 static const int kLoudness[] = { 2, 4, 10, 18, 30 };
 
-- (void)loudnessChosen:(NSSegmentedControl *)control {
-    hw_floor = kLoudness[MAX(0, MIN(4, control.selectedSegment))];
+- (void)loudnessChosen:(MVButton *)button {
+    hw_floor = kLoudness[MAX(0, MIN(4, button.tag))];
     [NSUserDefaults.standardUserDefaults setInteger:hw_floor forKey:kFloor];
     if (_soft) [self setVolume:_volume showHUD:NO];
+    [_stepDots pulseAt:NSMakePoint(1, 0.7) strength:0.4 + button.tag * 0.15];
+    [self updateUI];
 }
 
 - (NSInteger)loudnessIndex {
@@ -910,60 +924,56 @@ static const int kLoudness[] = { 2, 4, 10, 18, 30 };
 // ---- 屏幕提示
 
 - (void)buildHUD {
-    NSRect frame = NSMakeRect(0, 0, 268, 60);
+    NSRect frame = NSMakeRect(0, 0, 320, 112);
     _hud = [[NSPanel alloc] initWithContentRect:frame
                 styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
                   backing:NSBackingStoreBuffered defer:YES];
     _hud.level = NSStatusWindowLevel;
     _hud.opaque = NO;
     _hud.backgroundColor = NSColor.clearColor;
+    _hud.hasShadow = YES;
     _hud.ignoresMouseEvents = YES;
     _hud.hidesOnDeactivate = NO;
     _hud.releasedWhenClosed = NO;
     _hud.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
                               NSWindowCollectionBehaviorFullScreenAuxiliary;
 
-    NSVisualEffectView *glass = [[NSVisualEffectView alloc] initWithFrame:frame];
-    glass.material = NSVisualEffectMaterialPopover;
-    glass.state = NSVisualEffectStateActive;
-    glass.wantsLayer = YES;
-    glass.layer.cornerRadius = 30;
-    glass.layer.masksToBounds = YES;
-
-    _hudIcon = [[NSImageView alloc] initWithFrame:NSMakeRect(18, 18, 26, 24)];
-    _hudIcon.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:16 weight:NSFontWeightMedium];
-    _hudIcon.contentTintColor = NSColor.labelColor;
-    _hudBars = [[MVBars alloc] initWithFrame:NSMakeRect(58, 16, 136, 28)];
-    _hudBars.count = 20;
-    _hudBars.barWidth = 4;
-    _hudBars.lowest = 5;
-    _hudBars.active = YES;
-    _hudText = addLabel(glass, @"", NSMakeRect(200, 19, 50, 22), 17, NSFontWeightSemibold, NSColor.labelColor);
-    _hudText.alignment = NSTextAlignmentRight;
-    [glass addSubview:_hudIcon];
-    [glass addSubview:_hudBars];
-    _hud.contentView = glass;
+    _hudDots = [[MVDots alloc] initWithFrame:frame];
+    _hudDots.cell = 7;
+    _hudDots.textHeight = 0.66;
+    _hudDots.source = NSMakePoint(0.5, 0.5);
+    _hudDots.wantsLayer = YES;
+    _hudDots.layer.cornerRadius = 56;
+    _hudDots.layer.masksToBounds = YES;
+    _hud.contentView = _hudDots;
 }
 
 - (void)updateHUD {
-    _hudIcon.image = [NSImage imageWithSystemSymbolName:[self speakerSymbol] accessibilityDescription:nil];
-    _hudBars.value = _volume;
-    _hudText.font = _volume == 0 ? [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold]
-                                 : [NSFont monospacedDigitSystemFontOfSize:17 weight:NSFontWeightSemibold];
-    _hudText.stringValue = _volume == 0 ? @"静音" : [NSString stringWithFormat:@"%d", _volume];
-    [_hudText setFrameOrigin:NSMakePoint(200, _volume == 0 ? 16 : 18)];
+    _hudDots.level = _volume;
+    _hudDots.text = [NSString stringWithFormat:@"%d", _volume];
 }
 
 - (void)flashHUD {
-    if (_panel.shown) return;          // 面板开着时已经能看到变化
+    if (_panel.shown) {                // 面板开着时已经能看到变化
+        [_dots pulseAt:NSMakePoint(0.5, 1) strength:0.6];
+        return;
+    }
     [self updateHUD];
     NSRect screen = NSScreen.mainScreen.visibleFrame;
-    [_hud setFrameOrigin:NSMakePoint(NSMidX(screen) - 134, NSMinY(screen) + 90)];
+    if (!_hud.visible) [_hud setFrameOrigin:NSMakePoint(NSMidX(screen) - 160, NSMinY(screen) + 90)];
+    _hud.alphaValue = 1;
     [_hud orderFrontRegardless];
+    [_hudDots pulseAt:NSMakePoint(0.5, 0.5) strength:0.5];
 
     NSUInteger token = ++_hudToken;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1200 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-        if (token == self->_hudToken) [self->_hud orderOut:nil];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1300 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        if (token != self->_hudToken) return;
+        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *context) {
+            context.duration = 0.25;
+            self->_hud.animator.alphaValue = 0;
+        } completionHandler:^{
+            if (token == self->_hudToken) [self->_hud orderOut:nil];
+        }];
     });
 }
 
@@ -996,7 +1006,7 @@ static const int kLoudness[] = { 2, 4, 10, 18, 30 };
 // ---- 设置窗口
 
 - (void)buildSettings {
-    CGFloat w = 500, h = 556;
+    CGFloat w = 840, h = 520, left = 380, x = left + 42, column = w - x - 44;
     _window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, w, h)
                     styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskFullSizeContentView
                       backing:NSBackingStoreBuffered defer:NO];
@@ -1008,52 +1018,50 @@ static const int kLoudness[] = { 2, 4, 10, 18, 30 };
     _window.delegate = self;
 
     MVCanvas *root = [[MVCanvas alloc] initWithFrame:NSMakeRect(0, 0, w, h)];
-    root.fill = windowFill();
+    root.fill = paper();
     _window.contentView = root;
-    NSColor *gray = NSColor.secondaryLabelColor;
 
-    NSImageView *icon = [[NSImageView alloc] initWithFrame:NSMakeRect(24, 40, 68, 68)];
-    icon.image = NSApp.applicationIconImage;
-    icon.imageScaling = NSImageScaleProportionallyUpOrDown;
-    [root addSubview:icon];
-    _headline = addLabel(root, @"", NSMakeRect(102, 48, 370, 28), 20, NSFontWeightSemibold, NSColor.labelColor);
-    _subline = addLabel(root, @"", NSMakeRect(102, 78, 370, 20), 13, NSFontWeightRegular, gray);
+    _stepDots = [[MVDots alloc] initWithFrame:NSMakeRect(0, 0, left, h)];
+    _stepDots.cell = 15;
+    _stepDots.textCenter = NSMakePoint(0.5, 0.47);
+    _stepDots.textHeight = 0.54;
+    _stepDots.hush = @[ [NSValue valueWithRect:NSMakeRect(0, 0.88, 0.5, 0.1)] ];
+    [root addSubview:_stepDots];
+    _stepLeft = addLabel(root, @"", NSMakeRect(30, 466, 280, 28), 20, NSFontWeightHeavy, NSColor.whiteColor);
 
-    MVCard *steps = [[MVCard alloc] initWithFrame:NSMakeRect(28, 124, 444, 210)];
-    steps.fill = cardFill();
-    steps.radius = 14;
-    steps.outlined = YES;
-    steps.lines = @[ [NSValue valueWithRect:NSMakeRect(54, 70, 389, 1)], [NSValue valueWithRect:NSMakeRect(54, 140, 389, 1)] ];
-    [root addSubview:steps];
-    _stepMonitor = [MVStep stepIn:steps top:0 number:1 title:@"连接显示器" target:self action:@selector(monitorButton:)];
-    _stepAudio = [MVStep stepIn:steps top:70 number:2 title:@"允许低音量细调" target:self action:@selector(audioButton:)];
-    _stepKeys = [MVStep stepIn:steps top:140 number:3 title:@"启用键盘音量键" target:self action:@selector(keysButton:)];
+    _headline = addLabel(root, @"", NSMakeRect(x, 54, column + 20, 100), 36, NSFontWeightHeavy, inkColor());
+    _detail = addLabel(root, @"", NSMakeRect(x, 162, column, 108), 16, NSFontWeightRegular, inkColor());
 
-    MVCard *options = [[MVCard alloc] initWithFrame:NSMakeRect(28, 352, 444, 136)];
-    options.fill = cardFill();
-    options.radius = 14;
-    options.outlined = YES;
-    options.lines = @[ [NSValue valueWithRect:NSMakeRect(16, 52, 427, 1)] ];
-    [root addSubview:options];
-    addLabel(options, @"登录时自动启动", NSMakeRect(14, 17, 260, 18), 13.5, NSFontWeightMedium, NSColor.labelColor);
-    _loginSwitch = [MVSwitch switchIn:options at:NSMakePoint(384, 13) label:@"登录时自动启动"
+    _options = [[MVCanvas alloc] initWithFrame:NSMakeRect(x, 176, column + 4, 170)];
+    [root addSubview:_options];
+    addLabel(_options, @"开机自动打开", NSMakeRect(0, 6, 240, 24), 16, NSFontWeightMedium, inkColor());
+    _loginSwitch = [MVSwitch switchIn:_options at:NSMakePoint(column - 60, 0) label:@"开机自动打开"
                                target:self action:@selector(toggleLogin:)];
-    addLabel(options, @"整体响度", NSMakeRect(14, 66, 100, 18), 13.5, NSFontWeightMedium, NSColor.labelColor);
-    NSTextField *hint = addLabel(options, @"选到音量在一半时听着刚好", NSMakeRect(180, 67, 250, 16), 12,
-                                 NSFontWeightRegular, gray);
-    hint.alignment = NSTextAlignmentRight;
-    _loudness = [NSSegmentedControl segmentedControlWithLabels:@[ @"很轻", @"轻", @"标准", @"响", @"很响" ]
-                    trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(loudnessChosen:)];
-    _loudness.segmentDistribution = NSSegmentDistributionFillEqually;
-    _loudness.frame = NSMakeRect(14, 94, 416, 28);
-    [options addSubview:_loudness];
+    addLabel(_options, @"觉得整体太响还是太轻？", NSMakeRect(0, 66, 320, 24), 16, NSFontWeightMedium, inkColor());
+    _loudness = [NSMutableArray array];
+    NSArray<NSString *> *names = @[ @"很轻", @"轻", @"标准", @"响", @"很响" ];
+    CGFloat each = (column - 4 * 6) / 5;
+    for (NSInteger i = 0; i < 5; i++) {
+        MVButton *b = [MVButton buttonIn:_options frame:NSMakeRect(i * (each + 6), 102, each, 44)
+                                  target:self action:@selector(loudnessChosen:)];
+        b.tag = i;
+        b.radius = 14;
+        b.fontSize = 14;
+        b.accessibilityLabel = names[(NSUInteger)i];
+        [b setText:names[(NSUInteger)i]];
+        [_loudness addObject:b];
+    }
 
-    _conflict = addLabel(root, @"", NSMakeRect(28, 502, 330, 34), 12, NSFontWeightRegular, tone(0x9A5B00, 1, 0xFFC45C, 1));
-    MVButton *done = [MVButton buttonIn:root frame:NSMakeRect(380, 504, 92, 32) target:_window action:@selector(performClose:)];
-    done.fill = primaryFill();
-    done.ink = primaryInk();
-    [done setText:@"完成"];
-    done.keyEquivalent = @"\r";
+    _conflict = addLabel(root, @"", NSMakeRect(x, 346, column, 36), 13, NSFontWeightMedium, tone(0xA33A00, 0xFFB38A));
+    _primary = [MVButton buttonIn:root frame:NSMakeRect(x, 392, column, 62) target:self action:@selector(primaryClicked:)];
+    _primary.fill = inkColor();
+    _primary.ink = paper();
+    _primary.fontSize = 19;
+    _primary.keyEquivalent = @"\r";
+    _secondary = [MVButton buttonIn:root frame:NSMakeRect(x, 462, column, 34) target:self action:@selector(secondaryClicked:)];
+    _secondary.fill = NSColor.clearColor;
+    _secondary.ink = quietInk();
+    _secondary.fontSize = 14;
     [_window center];
 }
 
@@ -1072,70 +1080,91 @@ static const int kLoudness[] = { 2, 4, 10, 18, 30 };
 
 - (void)updateSettings {
     NSString *app = appName();
+    BOOL monitorReady = _connected && _outputIsMonitor;
+    BOOL audioReady = _perm == PERM_UNAVAILABLE || ![self fineEnabled] || (_perm == PERM_GRANTED && !_tapError);
+    BOOL keysReady = [self keysEnabled] || [self skippedKeys];
+    int left = !monitorReady + !audioReady + !keysReady;
+    int step = !monitorReady ? STEP_MONITOR : !audioReady ? STEP_AUDIO : !keysReady ? STEP_KEYS : STEP_DONE;
 
-    if (!_found) {
-        [_stepMonitor setDone:NO detail:@"没有找到外接显示器。请确认线已插好、屏幕已点亮。用了扩展坞的话，换成直连再试。"
-                       button:@"重新检测"];
-    } else if (_reply == DDC_UNSUPPORTED) {
-        [_stepMonitor setDone:NO detail:[NSString stringWithFormat:@"%@ 不支持用指令调音量，%@ 对它不起作用。", _name, app]
-                       button:@"重新检测"];
-    } else if (!_connected) {
-        [_stepMonitor setDone:NO detail:[NSString stringWithFormat:
-            @"%@ 没有响应。请在显示器自带的菜单里打开 DDC/CI，再重新检测。", _name] button:@"重新检测"];
-    } else if (!_outputIsMonitor) {
-        [_stepMonitor setDone:NO detail:[NSString stringWithFormat:
-            @"声音正从“%@”播放。请把声音输出改成 %@。", outputName(), _name] button:@"声音设置"];
+    NSString *title, *text = @"", *button = @"完成", *skip = nil;
+    if (step == STEP_MONITOR) {
+        button = @"再找一次";
+        if (!_found) {
+            title = @"还没找到\n显示器。";
+            text = @"请确认线已插好、屏幕已点亮。用了扩展坞的话，换成直连再试。";
+        } else if (_reply == DDC_UNSUPPORTED) {
+            title = @"这台显示器\n不听指令。";
+            text = [NSString stringWithFormat:@"%@ 不支持用指令调音量，%@ 对它不起作用。", _name, app];
+        } else if (!_connected) {
+            title = @"显示器\n没有回应。";
+            text = [NSString stringWithFormat:@"请在 %@ 自带的菜单里打开 DDC/CI，再试一次。", _name];
+        } else {
+            title = @"声音还没走\n显示器。";
+            text = [NSString stringWithFormat:@"现在从“%@”播放。请把声音输出改成 %@。", outputName(), _name];
+            button = @"打开声音设置";
+        }
+    } else if (step == STEP_AUDIO) {
+        title = @"允许它\n把声音调小。";
+        text = _perm == PERM_DENIED
+            ? [NSString stringWithFormat:@"请在“录屏与系统录音”里打开 %@。声音只在内存里调小，不录、不存、不上传。", app]
+            : @"系统会问能不能录制系统音频。声音只在内存里调小，不录、不存、不上传。";
+        button = _perm == PERM_DENIED ? @"打开设置" : @"允许";
+        skip = @"先跳过，低音量可能偏响";
+        if (_perm == PERM_GRANTED) { title = @"低音量细调\n没有启动。"; text = _tapError ?: @""; button = @"再试一次"; }
+    } else if (step == STEP_KEYS) {
+        title = @"把音量键\n交给它。";
+        text = [NSString stringWithFormat:@"在“辅助功能”里打开 %@。开着却没生效，就用“−”删掉再添加。", app];
+        button = @"打开设置";
+        skip = @"先跳过，只用菜单栏调";
     } else {
-        [_stepMonitor setDone:YES detail:_name button:nil];
+        title = [self keysEnabled] ? @"好了，按一下\n音量键试试。" : @"好了，点菜单栏\n的喇叭试试。";
     }
 
-    BOOL skipped = NO;
-    if (_perm == PERM_UNAVAILABLE) {
-        skipped = YES;
-        [_stepAudio setDone:NO detail:@"这个系统不支持。音量仍然可以调，只是低音量段可能偏响。" button:nil];
-    } else if (![self fineEnabled]) {
-        skipped = YES;
-        [_stepAudio setDone:NO detail:@"已经关闭，可以在菜单栏面板里重新打开。" button:nil];
-    } else if (_perm == PERM_GRANTED) {
-        [_stepAudio setDone:_tapError == nil detail:_tapError ?: @"声音只在内存里调小，不录制、不保存、不上传。"
-                     button:_tapError ? @"重试" : nil];
-    } else if (_perm == PERM_DENIED) {
-        [_stepAudio setDone:NO detail:[NSString stringWithFormat:
-            @"请在“录屏与系统录音”里打开 %@。声音只在内存里调小，不录制。", app] button:@"打开设置"];
-    } else {
-        [_stepAudio setDone:NO detail:@"系统会问能不能录制系统音频。声音只在内存里调小，不录制、不保存、不上传。"
-                     button:@"允许"];
+    _headline.stringValue = title;
+    _detail.stringValue = text;
+    _detail.hidden = step == STEP_DONE;
+    _options.hidden = step != STEP_DONE;
+    [_primary setText:button];
+    _secondary.hidden = skip == nil;
+    [_secondary setText:skip ?: @""];
+
+    // 还剩几步，左边就显示几；越接近完成，画面越安静
+    static const int kHeat[] = { 20, 36, 56, 74 };
+    _stepDots.level = kHeat[left];
+    _stepDots.text = left ? [NSString stringWithFormat:@"%d", left] : @"v";
+    _stepLeft.stringValue = left ? [NSString stringWithFormat:@"还剩 %d 步", left] : @"都好了";
+    if (step != _step) { _step = step; [_stepDots pulseAt:NSMakePoint(1, 0.85) strength:1.1]; }
+
+    [_loginSwitch show:[self loginState] == NSControlStateValueOn enabled:YES];
+    NSInteger chosen = [self loudnessIndex];
+    for (MVButton *b in _loudness) {
+        BOOL on = b.tag == chosen;
+        b.fill = on ? accentColor() : softFill();
+        b.ink = on ? NSColor.whiteColor : inkColor();
+        [b setText:b.accessibilityLabel];
+        b.needsDisplay = YES;
     }
-
-    BOOL keys = [self keysEnabled];
-    [_stepKeys setDone:keys detail:keys ? @"按住 Shift + Option 再按音量键，每次只变 1%。"
-        : [NSString stringWithFormat:@"在“辅助功能”里打开 %@。开着却没生效，就用“−”删掉再添加。", app]
-                button:keys ? nil : @"打开设置"];
-
-    // 第一个没完成的就是现在要做的；其余的先放着
-    int left = 0;
-    for (MVStep *step in @[ _stepMonitor, _stepAudio, _stepKeys ]) {
-        BOOL pending = !step.done && !(step == _stepAudio && skipped);
-        [step setCurrent:pending && left == 0];
-        left += pending;
-    }
-    NSString *headline = @"都设置好了";
-    if (left == 1) headline = @"还差一步就能用";
-    if (left == 2) headline = @"还差两步就能用";
-    if (left == 3) headline = @"三步就能用";
-    _headline.stringValue = headline;
-    _subline.stringValue = left ? @"之后点菜单栏的图标，或直接按键盘音量键。" : @"点菜单栏的图标，或直接按键盘音量键。";
-
-    _loginSwitch.state = [self loginState];
-    _loginSwitch.needsDisplay = YES;
-    _loudness.selectedSegment = [self loudnessIndex];
 
     NSString *other = nil;
     for (NSRunningApplication *a in NSWorkspace.sharedWorkspace.runningApplications) {
         if ([@[ @"BetterDisplay", @"MonitorControl", @"Lunar" ] containsObject:a.localizedName ?: @""]) other = a.localizedName;
     }
     _conflict.stringValue = other
-        ? [NSString stringWithFormat:@"%@ 正在运行，两个软件会抢音量键，请只保留一个。", other] : @"";
+        ? [NSString stringWithFormat:@"%@ 正在运行，会抢音量键，请只留一个。", other] : @"";
+}
+
+- (void)primaryClicked:(id)sender {
+    if (_step == STEP_MONITOR) [self monitorButton:nil];
+    else if (_step == STEP_AUDIO) [self audioButton:nil];
+    else if (_step == STEP_KEYS) [self keysButton:nil];
+    else [_window performClose:nil];
+}
+
+- (void)secondaryClicked:(id)sender {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    if (_step == STEP_AUDIO) [defaults setBool:YES forKey:kFineOff];
+    if (_step == STEP_KEYS) [defaults setBool:YES forKey:kSkipKeys];
+    [self updateUI];
 }
 
 - (void)openURL:(NSString *)url {
@@ -1201,35 +1230,43 @@ static const int kLoudness[] = { 2, 4, 10, 18, 30 };
     _name = @"DELL S2725QS";
     _reply = DDC_OK;
     _perm = PERM_GRANTED;
-    _volume = 18;
     hw_floor = 4;
     [self buildPanel];
     [self buildHUD];
     [self buildSettings];
     NSView *settings = _window.contentView, *hud = _hud.contentView;     // 截图时会离开原来的窗口，先记下来
     for (int dark = 0; dark < 2; dark++) {
-        NSString *suffix = dark ? @"dark" : @"light";
         NSString *(^file)(NSString *) = ^(NSString *name) {
-            return [folder stringByAppendingPathComponent:[NSString stringWithFormat:@"%@-%@.png", name, suffix]];
+            return [folder stringByAppendingPathComponent:[NSString stringWithFormat:@"%@-%@.png", name, dark ? @"dark" : @"light"]];
         };
-        NSColor *panelColor = dark ? hexColor(0x212B2D, 1) : hexColor(0xFBFCFC, 1);
-        _volume = 18;
-        _outputIsMonitor = YES;
-        _perm = PERM_GRANTED;
-        [self updateUI];
-        [self save:_panelView background:panelColor dark:dark to:file(@"panel")];
-        [self save:settings background:nil dark:dark to:file(@"settings")];
-
-        _volume = 0;
-        _outputIsMonitor = NO;
-        _perm = PERM_UNKNOWN;
-        [self updateUI];
-        [self save:_panelView background:panelColor dark:dark to:file(@"panel-notice")];
-        [self save:settings background:nil dark:dark to:file(@"settings-setup")];
-
-        _volume = 35;
-        [self updateHUD];
-        [self save:hud background:panelColor dark:dark to:file(@"hud")];
+        void (^panel)(int, BOOL, NSString *) = ^(int volume, BOOL output, NSString *name) {
+            self->_volume = volume;
+            self->_outputIsMonitor = output;
+            [self updateUI];
+            [self->_dots settle];
+            [self save:self->_panelView background:nil dark:dark to:file(name)];
+        };
+        void (^setup)(BOOL, int, NSString *) = ^(BOOL connected, int perm, NSString *name) {
+            self->_connected = connected;
+            self->_reply = connected ? DDC_OK : DDC_IO_ERROR;
+            self->_perm = perm;
+            [self updateUI];
+            [self->_stepDots settle];
+            [self save:settings background:nil dark:dark to:file(name)];
+        };
+        panel(18, YES, @"panel-18");
+        panel(50, NO, @"panel-50-notice");
+        panel(100, YES, @"panel-100");
+        panel(0, YES, @"panel-0");
+        setup(NO, PERM_UNKNOWN, @"setup-monitor");
+        setup(YES, PERM_UNKNOWN, @"setup-audio");
+        setup(YES, PERM_GRANTED, @"setup-done");
+        for (NSNumber *v in @[ @30, @72 ]) {
+            _volume = v.intValue;
+            [self updateHUD];
+            [_hudDots settle];
+            [self save:hud background:hexColor(0x9FB0A9, 1) dark:dark to:file([NSString stringWithFormat:@"hud-%@", v])];
+        }
     }
 }
 
