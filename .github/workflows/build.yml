@@ -59,8 +59,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # 在网页上新建发布时，发布页已经存在，把安装包挂上去即可；只推送标签时，先建发布页。
           # 带连字符的版本（比如 v1.0.0-beta.1）是测试版，不会出现在“最新版本”里
           extra=""
           case "$GITHUB_REF_NAME" in *-*) extra="--prerelease" ;; esac
-          gh release create "$GITHUB_REF_NAME" dist/*.dmg --title "$GITHUB_REF_NAME" --generate-notes $extra \
-            || gh release view "$GITHUB_REF_NAME"
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
+            || gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes $extra || true
+          gh release upload "$GITHUB_REF_NAME" dist/*.dmg --clobber
