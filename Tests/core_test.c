@@ -132,6 +132,29 @@ static void testMode(void) {
     }
 }
 
+static void testListens(void) {
+    assert(monitor_listens(1, DDC_OK, 0, 1) == 1 && monitor_listens(1, DDC_OK, 0, 0) == 1);
+    assert(monitor_listens(1, DDC_NO_REPLY, 0, 1) == 0);        // 电视不回答：不能当它听，否则音量调了没反应
+    assert(monitor_listens(1, DDC_NO_REPLY, 1, 1) == 1);        // 以前回答过，这次漏了
+    assert(monitor_listens(1, DDC_NO_REPLY, 0, 0) == 1);        // 不能减弱声音时，只能试着发
+    for (int t = 0; t < 4; t++) {
+        assert(monitor_listens(0, DDC_OK, t & 1, t >> 1) == 0);
+        assert(monitor_listens(1, DDC_UNSUPPORTED, t & 1, t >> 1) == 0);
+        assert(monitor_listens(1, DDC_IO_ERROR, t & 1, t >> 1) == 0);
+    }
+}
+
+static void testAfterMac(void) {
+    for (hw_floor = 4; hw_floor <= 16; hw_floor += 6)
+        for (int x = 0; x <= 100; x++)
+            for (int hw = -1; hw <= 100; hw++) {
+                int plain = volume_after_mac(x, hw, 0), fine = volume_after_mac(x, hw, 1);
+                assert(plain >= 0 && plain <= x && (hw < 0 || plain <= hw));
+                assert(fine >= 0 && fine <= x);
+                if (hw >= hw_floor) assert(soft_hardware(fine) <= hw);      // 发给显示器的音量不会比现在大
+            }
+}
+
 static AudioBufferList *bufferList(int buffers, int channels, int frames) {
     AudioBufferList *l = calloc(1, sizeof(AudioBufferList) + sizeof(AudioBuffer) * 8);
     l->mNumberBuffers = (UInt32)buffers;
@@ -257,6 +280,8 @@ int main(void) {
     testMapping();
     testMacOnly();
     testMode();
+    testListens();
+    testAfterMac();
     testAudio();
     testColors();
     testDots();

@@ -145,11 +145,27 @@ static int should_use_mac_only(int onMonitor, int supported, int chosen, int con
     return deaf || failures >= 2;
 }
 
+// 算不算真的能给显示器发指令。发出去却没有回答时说不准：可能是只听不答的显示器，也可能是根本不理的电视。
+// 只有确认过它听（trusted），或者没有别的办法（supported 为 0）时，才当它听
+static int monitor_listens(int found, int reply, int trusted, int supported) {
+    if (!found) return 0;
+    if (reply == DDC_OK) return 1;
+    return reply == DDC_NO_REPLY && (trusted || !supported);
+}
+
 static int soft_from_hardware(int hw) {
     if (hw <= 0) return 0;
     if (hw >= 100) return 100;
     if (hw < hw_floor) return (int)lround(50.0 * sqrt((double)hw / hw_floor));
     return (int)lround(50.0 + 50.0 * log((double)hw / hw_floor) / log(100.0 / hw_floor));
+}
+
+// 从“只在 Mac 里调”换回给显示器发指令时，滑块停在哪。显示器自己可能正开得很大，
+// 所以取两边较小的，保证换的时候不会突然变响。hw 为 -1 表示不知道显示器现在多大
+static int volume_after_mac(int x, int hw, int fine) {
+    int limit = hw < 0 ? 20 : fine ? soft_from_hardware(hw) : hw;
+    while (fine && limit > 50 && soft_hardware(limit) > hw) limit--;      // 四舍五入可能多出一格
+    return x < limit ? x : limit;
 }
 
 static float *channel_at(const AudioBufferList *list, UInt32 c, UInt32 *stride, UInt32 *frames) {
