@@ -128,6 +128,23 @@ static float soft_gain(int x) {
     return t * t;
 }
 
+// “只在 Mac 里调”：显示器不听指令时，从 0 到 100 全靠 Mac 减弱，100 就是原来的响度
+static float mac_gain(int x) {
+    if (x <= 0) return 0.0f;
+    if (x >= 100) return 1.0f;
+    float t = x / 100.0f;
+    return t * t;
+}
+
+// 该不该只在 Mac 里调。条件从左到右：声音走显示器、系统支持减弱声音、用户自己选了、
+// 现在能给显示器发指令、以前确认过它听指令、以前确认过它不听、连续失败的次数
+static int should_use_mac_only(int onMonitor, int supported, int chosen, int connected, int listens, int deaf, int failures) {
+    if (!onMonitor || !supported) return 0;
+    if (chosen) return 1;
+    if (connected || listens) return 0;           // 听指令的显示器偶尔没回应，不换方式
+    return deaf || failures >= 2;
+}
+
 static int soft_from_hardware(int hw) {
     if (hw <= 0) return 0;
     if (hw >= 100) return 100;

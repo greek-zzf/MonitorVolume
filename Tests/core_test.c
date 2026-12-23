@@ -112,6 +112,26 @@ static void testMapping(void) {
     }
 }
 
+static void testMacOnly(void) {
+    assert(mac_gain(0) == 0 && mac_gain(100) == 1 && mac_gain(-5) == 0 && mac_gain(200) == 1);
+    for (int x = 1; x <= 100; x++) assert(mac_gain(x) > mac_gain(x - 1) && mac_gain(x) <= 1);     // 只减弱，绝不放大
+}
+
+static void testMode(void) {
+    //                         显示器 支持 自选 能连 听过 不听 失败
+    assert(should_use_mac_only(1, 1, 0, 1, 1, 0, 0) == 0);      // 正常的电脑显示器
+    assert(should_use_mac_only(1, 1, 0, 0, 1, 0, 9) == 0);      // 听指令的显示器一时没回应，不能换
+    assert(should_use_mac_only(1, 1, 0, 0, 0, 0, 1) == 0);      // 第一次失败，再等等
+    assert(should_use_mac_only(1, 1, 0, 0, 0, 0, 2) == 1);      // 电视：连续两次不行就换
+    assert(should_use_mac_only(1, 1, 0, 0, 0, 1, 0) == 1);      // 见过的电视：开机马上就换
+    assert(should_use_mac_only(1, 1, 0, 1, 0, 1, 0) == 0);      // 后来打开了 DDC/CI，自动换回来
+    assert(should_use_mac_only(1, 1, 1, 1, 1, 0, 0) == 1);      // 用户自己选的，始终照办
+    for (int bits = 0; bits < 32; bits++) {                     // 声音不走显示器，或系统不支持时，一律不接管
+        assert(should_use_mac_only(0, 1, bits & 1, bits >> 1 & 1, bits >> 2 & 1, bits >> 3 & 1, bits >> 4 ? 5 : 0) == 0);
+        assert(should_use_mac_only(1, 0, bits & 1, bits >> 1 & 1, bits >> 2 & 1, bits >> 3 & 1, bits >> 4 ? 5 : 0) == 0);
+    }
+}
+
 static AudioBufferList *bufferList(int buffers, int channels, int frames) {
     AudioBufferList *l = calloc(1, sizeof(AudioBufferList) + sizeof(AudioBuffer) * 8);
     l->mNumberBuffers = (UInt32)buffers;
@@ -235,6 +255,8 @@ int main(void) {
     testDDC();
     testEDID();
     testMapping();
+    testMacOnly();
+    testMode();
     testAudio();
     testColors();
     testDots();
