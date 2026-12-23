@@ -77,6 +77,8 @@ typedef struct { double x, y, r, a; } MVRing;
 @property (nonatomic) CGFloat textHeight;              // 字高，占画面高度的比例
 @property (nonatomic) NSPoint source;                  // 波纹中心，占画面的比例
 @property (nonatomic, copy) NSArray<NSValue *> *hush;  // 有字的地方，背景的点自己安静下来
+@property (nonatomic) CGFloat trackY;                  // 滑轨的高度位置，占画面的比例；0 表示不画
+@property (nonatomic) BOOL hinting;                    // 圆钮自己左右晃一晃，提示可以拖
 @property (nonatomic) BOOL active;
 @property (nonatomic) BOOL dragging;
 @property (nonatomic, copy) void (^onChange)(int value);
@@ -88,7 +90,7 @@ typedef struct { double x, y, r, a; } MVRing;
 @implementation MVDots {
     float *_mask, *_goal;
     int _cols, _rows;
-    double _shown, _time, _scroll;
+    double _shown, _handle, _time, _scroll;       // _handle 是圆钮的位置，比颜色跟得更紧
     BOOL _dirty, _started;
     MVRing _rings[6];
     CADisplayLink *_link;
@@ -117,6 +119,8 @@ typedef struct { double x, y, r, a; } MVRing;
 
 - (void)setLevel:(int)level { if (level != _level) { _level = level; [self wake]; } }
 - (void)setText:(NSString *)text { if (![text isEqualToString:_text]) { _text = [text copy]; _dirty = YES; [self wake]; } }
+- (void)setActive:(BOOL)active { if (active != _active) { _active = active; [self wake]; } }
+- (void)setHinting:(BOOL)hinting { if (hinting != _hinting) { _hinting = hinting; [self wake]; } }
 - (void)setFrameSize:(NSSize)size { [super setFrameSize:size]; _dirty = YES; [self wake]; }
 - (BOOL)still { return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion; }
 
@@ -169,7 +173,7 @@ typedef struct { double x, y, r, a; } MVRing;
     }
     if (!_started) {
         _started = YES;
-        _shown = _level;
+        _shown = _handle = _level;
         memcpy(_mask, _goal, sizeof(float) * (size_t)(cols * rows));
     }
 }
@@ -178,6 +182,7 @@ typedef struct { double x, y, r, a; } MVRing;
     [self prepare];
     _time += dt;
     _shown += (_level - _shown) * (1 - exp(-dt * 7));
+    _handle += (_level - _handle) * (_dragging ? 1 : 1 - exp(-dt * 16));
     double span = hypot(self.bounds.size.width, self.bounds.size.height), ease = 1 - exp(-dt * 11);
     for (int i = 0; i < 6; i++) { _rings[i].r += dt * span * 0.75; _rings[i].a *= exp(-dt * 1.7); }
     for (int k = 0; k < _cols * _rows; k++) {
@@ -209,6 +214,8 @@ typedef struct { double x, y, r, a; } MVRing;
     double cw = w / _cols, ch = h / _rows, cell = fmin(cw, ch), span = hypot(w, h);
     double a = pow(_shown / 100, 0.8), shake = ![self still] && a > 0.78 ? (a - 0.78) * cell * 1.5 : 0;
     double sx = _source.x * w, sy = _source.y * h, soft = cell * 3;
+    BOOL track = _trackY > 0 && [self usable];
+    if (track) { sx = [self handleX]; sy = _trackY * h; }      // 声音从你手里的圆钮荡开
 
     [rampColor(kGround, 6, _shown, 1) setFill];
     NSRectFill(self.bounds);
@@ -241,6 +248,47 @@ typedef struct { double x, y, r, a; } MVRing;
     CGContextFillPath(ctx);
     CGPathRelease(back);
     CGPathRelease(front);
+    if (track) [self drawTrackAt:_trackY * h];
+}
+
+static const CGFloat kInset = 24;
+
+- (double)handleX {
+    double x = slider_x(_handle, self.bounds.size.width, kInset);
+    if (!_hinting || _dragging || [self still]) return x;
+    double t = fmod(_time, 2.8);                           // 晃两下，停一会儿，再晃
+    return t < 1.2 ? x + 13 * sin(t / 1.2 * 12.566) * (1 - t / 1.2) : x;
+}
+
+- (void)drawTrackAt:(CGFloat)y {
+    CGFloat w = self.bounds.size.width, x = [self handleX], r = _dragging ? 17 : 15;
+    int n = (int)lround((w - 2 * kInset) / 9);
+    for (int i = 0; i <= n; i++) {
+        double at = kInset + (w - 2 * kInset) * i / n, size = at <= x ? 3 : 2;
+        [[NSColor.whiteColor colorWithAlphaComponent:at <= x ? 1 : 0.5] setFill];
+        [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(at - size, y - size, 2 * size, 2 * size)] fill];
+    }
+    [NSGraphicsContext saveGraphicsState];
+    NSShadow *shadow = [[NSShadow alloc] init];
+    shadow.shadowColor = [NSColor.blackColor colorWithAlphaComponent:0.35];
+    shadow.shadowBlurRadius = 6;
+    shadow.shadowOffset = NSMakeSize(0, -2);
+    [shadow set];
+    [NSColor.whiteColor setFill];
+    [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(x - r, y - r, 2 * r, 2 * r)] fill];
+    [NSGraphicsContext restoreGraphicsState];
+
+    NSBezierPath *arrows = [NSBezierPath bezierPath];          // 圆钮上的左右箭头
+    for (int side = -1; side <= 1; side += 2) {
+        [arrows moveToPoint:NSMakePoint(x + side * 4, y - 4.5)];
+        [arrows lineToPoint:NSMakePoint(x + side * 8, y)];
+        [arrows lineToPoint:NSMakePoint(x + side * 4, y + 4.5)];
+    }
+    arrows.lineWidth = 2.4;
+    arrows.lineCapStyle = NSLineCapStyleRound;
+    arrows.lineJoinStyle = NSLineJoinStyleRound;
+    [rampColor(kGround, 6, _shown, 1) setStroke];
+    [arrows stroke];
 }
 
 // ---- 滑块
@@ -261,7 +309,7 @@ typedef struct { double x, y, r, a; } MVRing;
 
 - (void)follow:(NSEvent *)event {
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
-    [self change:slider_value(p.x, self.bounds.size.width, 24)];
+    [self change:slider_value(p.x, self.bounds.size.width, kInset)];
 }
 
 - (void)mouseDown:(NSEvent *)event {

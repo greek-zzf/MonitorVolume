@@ -7,7 +7,7 @@
 <img src="https://raw.githubusercontent.com/greek-zzf/MonitorVolume/screenshots/panel-100-light.png" width="270" alt="音量 100，画面变成朱红，点阵在震动">
 </p>
 
-面板上的数字由一片点阵组成：越响颜色越烫、波纹越大。在上面左右拖，就能调音量。
+面板上的数字由一片点阵组成：越响颜色越烫、波纹越大。拖动下面的圆钮，或者在画面上任意位置左右拖，就能调音量。
 
 用 HDMI 或 DisplayPort 接显示器时，macOS 的音量会变灰、停在最大。这个小软件解决两件事：
 

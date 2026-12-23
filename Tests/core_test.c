@@ -227,6 +227,7 @@ static void testDots(void) {
         assert(v >= prev && v >= 0 && v <= 100);
         prev = v;
     }
+    for (int v = 0; v <= 100; v++) assert(slider_value(slider_x(v, 360, 24), 360, 24) == v);   // 圆钮必须停在手指下面
     assert(slider_value(24, 360, 24) == 0 && slider_value(336, 360, 24) == 100 && slider_value(5, 4, 3) == 0);
 }
 

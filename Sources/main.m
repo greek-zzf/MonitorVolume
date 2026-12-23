@@ -344,6 +344,7 @@ static NSString *const kFineOff = @"fineControlOff";
 static NSString *const kFloor = @"hardwareFloor";
 static NSString *const kSetupDone = @"setupDone";
 static NSString *const kAskedKeys = @"askedAccessibility";
+static NSString *const kDragLearned = @"dragLearned";
 static NSString *const kSkipKeys = @"skipKeys";           // 用户选了“先跳过”，不再提醒启用音量键
 
 enum { STEP_MONITOR = 0, STEP_AUDIO, STEP_KEYS, STEP_DONE };
@@ -368,7 +369,8 @@ static CGEventRef onSystemKey(CGEventTapProxy proxy, CGEventType type, CGEventRe
     NSTimeInterval _panelClosedAt;
     MVCanvas *_panelView, *_panelFoot;
     MVDots *_dots;
-    NSTextField *_nameLabel, *_moodLabel, *_noticeText, *_fineNote;
+    NSTextField *_nameLabel, *_moodLabel, *_dragHint, *_noticeText, *_fineNote;
+    BOOL _dragLearned;          // 拖过一次以后，就不再提示
     MVCanvas *_notice;
     MVButton *_noticeButton, *_muteButton;
     MVSwitch *_fineSwitch;
@@ -504,22 +506,30 @@ static CGEventRef onSystemKey(CGEventTapProxy proxy, CGEventType type, CGEventRe
     [self addTo:_moreMenu title:@"退出" target:NSApp action:@selector(terminate:)];
 
     // 上面整片是点阵：既显示音量，也是滑块
-    _panelView = [[MVCanvas alloc] initWithFrame:NSMakeRect(0, 0, 360, 356)];
+    _panelView = [[MVCanvas alloc] initWithFrame:NSMakeRect(0, 0, 360, 392)];
     _panelView.fill = paper();
-    _dots = [[MVDots alloc] initWithFrame:NSMakeRect(0, 0, 360, 268)];
-    _dots.textCenter = NSMakePoint(0.5, 0.52);
-    _dots.hush = @[ [NSValue valueWithRect:NSMakeRect(0, 0.84, 0.32, 0.16)], [NSValue valueWithRect:NSMakeRect(0, 0, 0.55, 0.16)] ];
+    _dots = [[MVDots alloc] initWithFrame:NSMakeRect(0, 0, 360, 304)];
+    _dots.textCenter = NSMakePoint(0.5, 0.45);
+    _dots.trackY = 0.89;
+    _dots.hush = @[ [NSValue valueWithRect:NSMakeRect(0, 0.72, 0.32, 0.09)], [NSValue valueWithRect:NSMakeRect(0.66, 0.72, 0.34, 0.09)],
+                    [NSValue valueWithRect:NSMakeRect(0, 0.87, 1, 0.04)], [NSValue valueWithRect:NSMakeRect(0, 0, 0.55, 0.14)] ];
+    _dragLearned = [NSUserDefaults.standardUserDefaults boolForKey:kDragLearned];
     __weak MVApp *app = self;
-    _dots.onChange = ^(int value) { [app setVolume:value showHUD:NO]; };
+    _dots.onChange = ^(int value) {
+        [app learnedDragging];
+        [app setVolume:value showHUD:NO];
+    };
     [_panelView addSubview:_dots];
     _nameLabel = addLabel(_panelView, @"", NSMakeRect(18, 20, 270, 20), 14, NSFontWeightMedium, NSColor.whiteColor);
-    _moodLabel = addLabel(_panelView, @"", NSMakeRect(18, 228, 200, 24), 17, NSFontWeightHeavy, NSColor.whiteColor);
+    _moodLabel = addLabel(_panelView, @"", NSMakeRect(18, 216, 180, 24), 17, NSFontWeightHeavy, NSColor.whiteColor);
+    _dragHint = addLabel(_panelView, @"左右拖动", NSMakeRect(222, 218, 120, 20), 14, NSFontWeightMedium, NSColor.whiteColor);
+    _dragHint.alignment = NSTextAlignmentRight;
     MVButton *more = [MVButton buttonIn:_panelView frame:NSMakeRect(308, 8, 44, 44) target:self action:@selector(showMore:)];
     more.fill = NSColor.clearColor;
     more.ink = NSColor.whiteColor;
     [more setSymbol:@"ellipsis" size:17 label:@"更多"];
 
-    _notice = [[MVCanvas alloc] initWithFrame:NSMakeRect(0, 268, 360, 52)];
+    _notice = [[MVCanvas alloc] initWithFrame:NSMakeRect(0, 304, 360, 52)];
     _notice.fill = noticeFill();
     [_panelView addSubview:_notice];
     _noticeText = addLabel(_notice, @"", NSMakeRect(18, 17, 210, 20), 14, NSFontWeightMedium, noticeInk());
@@ -527,7 +537,7 @@ static CGEventRef onSystemKey(CGEventTapProxy proxy, CGEventType type, CGEventRe
     _noticeButton.fill = noticeInk();
     _noticeButton.ink = noticeFill();
 
-    _panelFoot = [[MVCanvas alloc] initWithFrame:NSMakeRect(0, 268, 360, 88)];
+    _panelFoot = [[MVCanvas alloc] initWithFrame:NSMakeRect(0, 304, 360, 88)];
     [_panelView addSubview:_panelFoot];
     _muteButton = [MVButton buttonIn:_panelFoot frame:NSMakeRect(18, 18, 52, 52) target:self action:@selector(toggleMute:)];
     _muteButton.radius = 16;
@@ -611,7 +621,9 @@ static CGEventRef onSystemKey(CGEventTapProxy proxy, CGEventType type, CGEventRe
     _dots.active = _connected;
     _dots.level = _connected ? _volume : 0;
     _dots.text = _connected ? [NSString stringWithFormat:@"%d", _volume] : @"";
-    _dots.textHeight = _volume == 100 ? 0.44 : 0.52;
+    _dots.textHeight = _volume == 100 ? 0.39 : 0.46;
+    _dots.hinting = _connected && !_dragLearned;
+    _dragHint.hidden = !_dots.hinting;
 
     // 只有需要你处理的时候才出现提醒，一次只说最要紧的一件
     NSString *notice = nil, *button = nil;
@@ -621,7 +633,7 @@ static CGEventRef onSystemKey(CGEventTapProxy proxy, CGEventType type, CGEventRe
     _notice.hidden = notice == nil;
     _noticeText.stringValue = notice ?: @"";
     [_noticeButton setText:button ?: @""];
-    CGFloat top = notice ? 320 : 268;
+    CGFloat top = notice ? 356 : 304;
     [_panelFoot setFrameOrigin:NSMakePoint(0, top)];
     NSSize size = NSMakeSize(360, top + 88);
     if (!NSEqualSizes(_panel.contentSize, size)) {
@@ -641,6 +653,13 @@ static CGEventRef onSystemKey(CGEventTapProxy proxy, CGEventType type, CGEventRe
         : [self fineEnabled] && needsPermission ? @"需要你允许一次"
         : [self fineEnabled] && _tapError ? _tapError : @"小声时更细腻";
     [_fineSwitch show:fineOn enabled:_perm != PERM_UNAVAILABLE];
+}
+
+// 只有真的用鼠标拖过才算学会；滚轮和方向键不算
+- (void)learnedDragging {
+    if (_dragLearned || !_dots.dragging) return;
+    _dragLearned = YES;
+    [NSUserDefaults.standardUserDefaults setBool:YES forKey:kDragLearned];
 }
 
 - (BOOL)skippedKeys {
@@ -1247,6 +1266,7 @@ static const int kLoudness[] = { 2, 4, 10, 18, 30 };
         void (^panel)(int, BOOL, NSString *) = ^(int volume, BOOL output, NSString *name) {
             self->_volume = volume;
             self->_outputIsMonitor = output;
+            self->_dragLearned = volume != 18;
             [self updateUI];
             [self->_dots settle];
             [self save:self->_panelView background:nil dark:dark to:file(name)];

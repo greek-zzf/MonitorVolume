@@ -179,6 +179,11 @@ static int slider_value(double x, double width, double inset) {
     return v <= 0 ? 0 : v >= 100 ? 100 : (int)lround(v);
 }
 
+// 反过来：这个音量时，圆钮应该停在哪里
+static double slider_x(double value, double width, double inset) {
+    return inset + (width - 2 * inset) * value / 100.0;
+}
+
 static double clampd(double v, double lo, double hi) { return v < lo ? lo : v > hi ? hi : v; }
 
 // ---- 颜色：越响越烫。在 OKLab 里过渡，中途不会发灰
