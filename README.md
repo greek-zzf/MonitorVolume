@@ -2,6 +2,10 @@
 
 让 Mac 的键盘音量键和菜单栏面板，控制外接显示器的音量。
 
+<p align="center">
+     <img src="docs/demo.gif" width="540" alt="MonitorVolume 演示：用 Mac 音量键控制外接显示器音量">
+</p>
+
 <p>
 <img src="https://raw.githubusercontent.com/greek-zzf/MonitorVolume/screenshots/panel-18-light.png" width="270" alt="音量 18，画面是安静的深青色">
 <img src="https://raw.githubusercontent.com/greek-zzf/MonitorVolume/screenshots/panel-100-light.png" width="270" alt="音量 100，画面变成朱红，点阵在震动">
