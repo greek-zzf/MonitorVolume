@@ -5,6 +5,7 @@
 #include "../Sources/audio.h"
 #import <AudioToolbox/AudioToolbox.h>
 #include <signal.h>
+#include <spawn.h>
 #include <sys/wait.h>
 
 static AudioDeviceID findDevice(NSString *want) {
@@ -19,7 +20,6 @@ static AudioDeviceID findDevice(NSString *want) {
         AudioObjectPropertyAddress b = { kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal, 0 };
         AudioObjectGetPropertyData(list[i], &b, 0, NULL, &n, &name);
         NSString *s = CFBridgingRelease(name);
-        if (getenv("LIST")) printf("  设备 %u：%s\n", list[i], s.UTF8String);
         if ([s containsString:want]) hit = list[i];
     }
     free(list);
@@ -74,6 +74,11 @@ static int play(AudioDeviceID dev, double freq, NSString *mode) {
         e |= AudioUnitInitialize(gUnit);
         e |= AudioOutputUnitStart(gUnit);
         if (e) { printf("  通话模式启动失败 %d\n", (int)e); return 1; }
+    } else if ([mode isEqualToString:@"tap"]) {
+        OSStatus e = 0;                 // 另一个同样会接管声音的软件，比如均衡器
+        atomic_store(&gGain, 1);
+        int step = tapStart(dev, &e);
+        if (step) { printf("  另一个软件接管失败：步骤 %d，错误 %d\n", step, (int)e); return 1; }
     } else {
         AudioDeviceIOProcID p, m;
         AudioDeviceCreateIOProcID(dev, playIO, NULL, &p);
@@ -114,8 +119,15 @@ static void check(BOOL ok, NSString *what, double value) {
 static BOOL near(double v, double want) { return fabs(v - want) < 0.03 + want * 0.08; }
 
 static pid_t start(const char *self, const char *freq, const char *mode) {
-    pid_t pid = fork();
-    if (!pid) { execl(self, self, "play", freq, mode, NULL); _exit(9); }
+    // 让它自立门户，不算在测试程序名下，和用户自己打开的软件一样
+    int (*disclaim)(posix_spawnattr_t *, int) = (int (*)(posix_spawnattr_t *, int))dlsym(RTLD_DEFAULT, "responsibility_spawnattrs_setdisclaim");
+    posix_spawnattr_t attr;
+    posix_spawnattr_init(&attr);
+    if (disclaim) disclaim(&attr, 1);
+    char *args[] = { (char *)self, "play", (char *)freq, (char *)mode, NULL };
+    extern char **environ;
+    pid_t pid = 0;
+    posix_spawn(&pid, self, NULL, &attr, args, environ);
     usleep(1500000);
     return pid;
 }
@@ -150,6 +162,12 @@ int main(int argc, const char *argv[]) {
         pid_t call = start(self, "1000", voice), app = 0;
         NSArray *who = callProcesses(&app);
         check(who.count >= 1, @"认出了通话软件", who.count);
+        for (NSNumber *n in who) {
+            AudioObjectPropertyAddress a = { kAudioProcessPropertyDevices, kAudioObjectPropertyScopeInput, 0 };
+            AudioDeviceID d[16]; UInt32 size = sizeof d;
+            if (AudioObjectGetPropertyData(n.unsignedIntValue, &a, 0, NULL, &size, d) == noErr)
+                for (UInt32 i = 0; i < size / 4; i++) printf("  它用来录音的设备 %u（声卡是 %u）\n", d[i], dev);
+        }
         printf("  归属 %d，扮演通话的进程 %d；现在通话 %.3f，音乐 %.3f\n", app, call, now(1000), now(440));
 
         unsigned before = atomic_load(&gHead);
@@ -172,6 +190,11 @@ int main(int argc, const char *argv[]) {
         check(near(now(440), 0.1), @"恢复后，音乐仍然是一成", now(440));
         unsigned c = atomic_load(&gCallbacks); usleep(300000);
         check(atomic_load(&gCallbacks) > c, @"声音处理一直在工作", atomic_load(&gCallbacks) - c);
+
+        pid_t other = start(self, "0", "tap");
+        usleep(1000000);
+        printf("  （参考）同时开着另一个接管声音的软件：音乐 %.3f，算作通话的有 %d 个\n", now(440), (int)callProcesses(NULL).count);
+        kill(other, SIGKILL); waitpid(other, NULL, 0);
 
         tapStop();
         usleep(800000);
