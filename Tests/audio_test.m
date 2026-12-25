@@ -185,6 +185,16 @@ static void describe(const char *title, pid_t pid) {
     }
 }
 
+static AudioDeviceID outputOnly(void) {
+    AudioObjectPropertyAddress a = { kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal, 0 };
+    AudioDeviceID list[64], hit = 0;
+    UInt32 size = sizeof list;
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &a, 0, NULL, &size, list) != noErr) return 0;
+    for (UInt32 i = 0; i < size / sizeof *list; i++)
+        if (streamBytes(list[i], kAudioObjectPropertyScopeOutput) && !inputChannels(list[i])) hit = list[i];
+    return hit;
+}
+
 static void setDefaults(AudioDeviceID dev) {
     for (int i = 0; i < 2; i++) {
         AudioObjectPropertyAddress a = { i ? kAudioHardwarePropertyDefaultInputDevice : kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal, 0 };
@@ -226,9 +236,9 @@ static int echoTest(AudioDeviceID dev, const char *self) {
     OSStatus err = 0;
     atomic_store(&gGain, 0.3f);
     int step = tapStart(dev, &err);
-    printf("  启动：步骤 %d，错误 %d；认出 %d 个通话进程\n", step, (int)err, (int)callProcesses(NULL).count);
+    printf("  启动：步骤 %d，错误 %d；认出 %d 个通话进程\n", step, (int)err, (int)callProcesses(dev).count);
     echoLeft(fds[0], "改之前，通话也被接管");
-    tapLeaveAlone(callProcesses(NULL));
+    tapLeaveAlone(callProcesses(dev));
     echoLeft(fds[0], "改之后，放过通话");
     tapStop();
     kill(call, SIGKILL);
@@ -241,7 +251,7 @@ int main(int argc, const char *argv[]) {
         loadTCC();
         AudioDeviceID dev = findDevice(@"BlackHole");
         if (!dev) { printf("没有找到虚拟声卡\n"); return 2; }
-        if (argc > 2) return play(dev, atof(argv[2]), argc > 3 ? @(argv[3]) : nil);
+        if (argc > 2) return play(getenv("ON") ? (AudioDeviceID)atoi(getenv("ON")) : dev, atof(argv[2]), argc > 3 ? @(argv[3]) : nil);
 
         setDefaults(dev);
         gRate = nominalRate(dev);
@@ -272,12 +282,12 @@ int main(int argc, const char *argv[]) {
         if (step) { kill(music, SIGKILL); return 1; }
         usleep(800000);
         check(near(now(440), 0.1), @"接管后，音乐变成一成，没有混进原声", now(440));
-        check(callProcesses(NULL).count == 0, @"只放音乐，不算通话", callProcesses(NULL).count);
+        check(callProcesses(dev).count == 0, @"只放音乐，不算通话", callProcesses(dev).count);
 
-        pid_t call = start(self, "1000", voice), app = 0;
-        NSArray *who = callProcesses(&app);
+        pid_t call = start(self, "1000", voice);
+        NSArray *who = callProcesses(dev);
         check(who.count >= 1, @"认出了通话软件", who.count);
-        printf("  归属 %d，扮演通话的进程 %d；现在通话 %.3f，音乐 %.3f\n", app, call, now(1000), now(440));
+        printf("  （参考）被接管时，通话 %.3f，音乐 %.3f\n", now(1000), now(440));
 
         unsigned before = atomic_load(&gHead);
         BOOL live = tapLeaveAlone(who);
@@ -293,7 +303,7 @@ int main(int argc, const char *argv[]) {
 
         kill(call, SIGKILL); waitpid(call, NULL, 0);
         usleep(1200000);
-        check(callProcesses(NULL).count == 0, @"挂断后，不再算通话", callProcesses(NULL).count);
+        check(callProcesses(dev).count == 0, @"挂断后，不再算通话", callProcesses(dev).count);
         check(tapLeaveAlone(@[]), @"恢复接管", 1);
         call = start(self, "1000", NULL);
         check(near(now(1000), 0.1), @"恢复后，新的声音也会被调小", now(1000));
@@ -305,8 +315,22 @@ int main(int argc, const char *argv[]) {
         pid_t other = start(self, "0", "tap");
         describe("另一个接管声音的软件", other);
         usleep(1000000);
-        printf("  （参考）同时开着另一个接管声音的软件：音乐 %.3f，算作通话的有 %d 个\n", now(440), (int)callProcesses(NULL).count);
+        printf("  （参考）同时开着另一个接管声音的软件：音乐 %.3f，算作通话的有 %d 个\n", now(440), (int)callProcesses(dev).count);
         kill(other, SIGKILL); waitpid(other, NULL, 0);
+
+        // 换到一台只有输出的声卡上，和真的显示器一样：均衡器之类不能被当成通话
+        AudioDeviceID screen = outputOnly();
+        if (screen) {
+            char id[16];
+            snprintf(id, sizeof id, "%u", screen);
+            setenv("ON", id, 1);
+            other = start(self, "0", "tap");
+            describe("在只有输出的声卡上接管声音的软件", other);
+            unsetenv("ON");
+            check(callProcesses(screen).count == 0, @"均衡器之类的软件，不算通话", callProcesses(screen).count);
+            check(callProcesses(dev).count == 0, @"在别的设备上放声音，不算通话", callProcesses(dev).count);
+            kill(other, SIGKILL); waitpid(other, NULL, 0);
+        } else printf("  （参考）这台机器没有只带输出的声卡，跳过一项\n");
 
         tapStop();
         usleep(800000);

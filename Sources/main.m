@@ -203,6 +203,8 @@ static NSString *const kMacVolume = @"macOnlyVolume";      // “只在 Mac 里�
 static NSString *const kListeners = @"monitorsThatListen";  // 确认听指令的，偶尔没回应也不换模式
 static NSString *const kDeaf = @"monitorsThatDoNot";        // 确认不听指令的，开机后直接用 Mac 调
 static NSString *const kMacOnly = @"monitorsMacOnly";       // 用户自己选了“只在 Mac 里调”的
+static NSString *const kCallGuard = @"avoidCallEcho";     // 通话时避免回音：没有这一项就是还没选过
+static NSString *const kCallAsked = @"askedCallEcho";
 static NSString *const kSkipKeys = @"skipKeys";           // 用户选了“先跳过”，不再提醒启用音量键
 
 enum { STEP_MONITOR = 0, STEP_AUDIO, STEP_KEYS, STEP_DONE };
@@ -228,8 +230,8 @@ static CGEventRef onSystemKey(CGEventTapProxy proxy, CGEventType type, CGEventRe
     MVCanvas *_panelView, *_panelFoot;
     MVDots *_dots;
     NSTextField *_nameLabel, *_moodLabel, *_dragHint, *_noticeText, *_fineTitle, *_fineNote;
-    NSMenuItem *_macOnlyItem;
-    BOOL _noticeOpensSound;
+    NSMenuItem *_macOnlyItem, *_callItem;
+    BOOL _noticeOpensSound, _noticeIsCall;
     BOOL _dragLearned;          // 拖过一次以后，就不再提示
     MVCanvas *_notice;
     MVButton *_noticeButton, *_muteButton;
@@ -271,6 +273,10 @@ static CGEventRef onSystemKey(CGEventTapProxy proxy, CGEventType type, CGEventRe
     int _reply;                 // 显示器对“读取音量”的回应，见 DDC_OK 等
     NSString *_name;
     NSUInteger _edits, _hudToken, _tapGeneration;
+    NSArray<NSNumber *> *_call;         // 正在通话的进程，空的就是没有通话
+    NSArray<NSNumber *> *_leftAlone;    // 其中已经放过、不去调小的
+    int _callMissing;                   // 连续多少次没看到通话了
+    BOOL _checkingCalls;
     BOOL _sampling;             // 正在生成界面截图，状态是假的
 }
 
@@ -373,6 +379,9 @@ static CGEventRef onSystemKey(CGEventTapProxy proxy, CGEventType type, CGEventRe
     [self addTo:_moreMenu title:@"只在 Mac 里调" target:self action:@selector(toggleMacOnly:)];
     _macOnlyItem = _moreMenu.itemArray.lastObject;
     _macOnlyItem.toolTip = @"显示器不听指令、或者调了没反应时用";
+    [self addTo:_moreMenu title:@"通话时避免回音" target:self action:@selector(toggleCallGuard:)];
+    _callItem = _moreMenu.itemArray.lastObject;
+    _callItem.toolTip = @"外放通话、对方听到自己的回音时用";
     [self addTo:_moreMenu title:[@"关于 " stringByAppendingString:appName()] target:self action:@selector(showAbout:)];
     [_moreMenu addItem:[NSMenuItem separatorItem]];
     [self addTo:_moreMenu title:@"退出" target:self action:@selector(quit:)];
@@ -500,12 +509,14 @@ static CGEventRef onSystemKey(CGEventTapProxy proxy, CGEventType type, CGEventRe
 
     // 只有需要你处理的时候才出现提醒，一次只说最要紧的一件
     NSString *notice = nil, *button = nil;
-    _noticeOpensSound = NO;
+    _noticeOpensSound = _noticeIsCall = NO;
     if (_macOnly && _perm != PERM_GRANTED) { notice = @"需要你允许一次才能调"; button = @"去允许"; }
     else if (_macOnly && _tapError) { notice = @"声音没有接上"; button = @"看看原因"; }
     else if (_found && !_outputIsMonitor && !_connected) { notice = @"声音没从显示器播放"; button = @"去切换"; _noticeOpensSound = YES; }
     else if (!_macOnly && !_connected && !searching) { notice = @"现在还调不了音量"; button = @"看看原因"; }
     else if (!ready) { }                 // 正在找，或者正在接上声音，等一两秒就好
+    else if ([self callMayEcho]) { notice = @"通话中，对方可能有回音"; button = @"避免回音"; _noticeIsCall = YES; }
+    else if (_leftAlone.count && [self gainFor:_volume] < BARELY_QUIETER) { notice = @"通话声音已恢复原响度"; button = @"改回来"; _noticeIsCall = YES; }
     else if (![self keysEnabled] && ![self skippedKeys]) { notice = @"键盘音量键还没启用"; button = @"去启用"; }
     else if (!_outputIsMonitor) { notice = @"声音没从显示器播放"; button = @"去切换"; _noticeOpensSound = YES; }
     _notice.hidden = notice == nil;
@@ -528,6 +539,7 @@ static CGEventRef onSystemKey(CGEventTapProxy proxy, CGEventType type, CGEventRe
     BOOL chosen = [self list:kMacOnly has:_outputLabel];
     _macOnlyItem.state = _macOnly ? NSControlStateValueOn : NSControlStateValueOff;
     _macOnlyItem.enabled = _outputIsMonitor && _perm != PERM_UNAVAILABLE && (!_macOnly || chosen || _reply == DDC_NO_REPLY);
+    _callItem.state = _leftAlone.count || [self callChoice] == 1 ? NSControlStateValueOn : NSControlStateValueOff;
     _fineSwitch.hidden = _macOnly;
     _fineTitle.stringValue = _macOnly ? @"只在 Mac 里调" : @"低音量细调";
     if (_macOnly) {
@@ -555,6 +567,7 @@ static CGEventRef onSystemKey(CGEventTapProxy proxy, CGEventType type, CGEventRe
 }
 
 - (void)noticeClicked:(id)sender {
+    if (_noticeIsCall) { [self toggleCallGuard:nil]; return; }
     [_panel performClose:nil];
     if (_noticeOpensSound) [self openSoundSettings];
     else [self showSettings:nil];
@@ -902,6 +915,90 @@ static const int kLoudness[] = { 2, 4, 10, 18, 30 };
         });
     // 显示器换了采样率（比如切换分辨率之后），音频处理要跟着重新启动
     [NSTimer scheduledTimerWithTimeInterval:5 target:self selector:@selector(checkRate) userInfo:nil repeats:YES];
+    NSTimer *calls = [NSTimer scheduledTimerWithTimeInterval:1 target:self selector:@selector(checkCalls) userInfo:nil repeats:YES];
+    calls.tolerance = 0.3;
+}
+
+// ---- 通话：放过通话软件的声音，对方才不会听到自己的回音
+
+- (void)checkCalls {
+    if (!_soft) {                               // 声音没有经过我们，不会有回音
+        if (_call.count) { _call = nil; [self applyCall]; }
+        return;
+    }
+    if (_checkingCalls) return;
+    _checkingCalls = YES;
+    AudioDeviceID dev = _output;
+    dispatch_async(gAudioQueue, ^{
+        NSArray *who = callProcesses(dev);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self->_checkingCalls = NO;
+            if (self->_soft) [self callSeen:who];
+        });
+    });
+}
+
+- (void)callSeen:(NSArray<NSNumber *> *)who {
+    if (who.count) _callMissing = 0;
+    else if (_call.count && ++_callMissing < 5) return;     // 有些软件闭麦时会关掉麦克风，等几秒再算挂断
+    BOOL began = who.count && !_call.count;
+    if (who.count == 0 && _call.count == 0) return;
+    if (![who isEqual:_call ?: @[]]) {
+        _call = who;
+        [self applyCall];
+    }
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    if (!began || ![self callMayEcho] || [defaults boolForKey:kCallAsked]) return;
+    [defaults setBool:YES forKey:kCallAsked];
+    [self offerCallGuard];
+}
+
+- (int)callChoice {
+    NSNumber *choice = [NSUserDefaults.standardUserDefaults objectForKey:kCallGuard];
+    return choice ? choice.boolValue : -1;
+}
+
+// 正在通话，而且声音经过我们、又还没决定怎么办
+- (BOOL)callMayEcho {
+    return _call.count && !_leftAlone.count && [self callChoice] < 0;
+}
+
+- (void)applyCall {
+    BOOL leave = should_leave_call(_call.count > 0, [self callChoice], [self gainFor:_volume], _leftAlone.count > 0);
+    NSArray *want = leave ? _call : @[];
+    if (![want isEqual:_leftAlone ?: @[]]) {
+        _leftAlone = want;
+        dispatch_async(gAudioQueue, ^{
+            if (tapLeaveAlone(want)) return;
+            dispatch_async(dispatch_get_main_queue(), ^{ [self reconcile:YES]; });
+        });
+    }
+    [self updateUI];
+}
+
+// 第一次遇到时，自动打开面板问一声。不抢焦点，不理它就自己收起来
+- (void)offerCallGuard {
+    if (_panel.shown) return;
+    [self updateUI];
+    [_panel showRelativeToRect:_item.button.bounds ofView:_item.button preferredEdge:NSRectEdgeMinY];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (self->_panel.shown && !NSApp.active) [self->_panel performClose:nil];
+    });
+}
+
+- (void)toggleCallGuard:(id)sender {
+    BOOL on = _leftAlone.count ? NO : [self callChoice] != 1;
+    if (on) {
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.messageText = @"通话的声音会变响";
+        alert.informativeText = [NSString stringWithFormat:@"要避免回音，通话声音就不能由 %@ 调小，会恢复原来的响度，可能比现在响很多。用音箱的话，请先调低一点。\n\n以后每次通话都会这样，其他声音不受影响。戴着连在 Mac 上的耳机通话，不需要打开它。", appName()];
+        [alert addButtonWithTitle:@"取消"];
+        [alert addButtonWithTitle:@"避免回音"];
+        [NSApp activate];
+        if ([alert runModal] == NSAlertFirstButtonReturn) return;
+    }
+    [NSUserDefaults.standardUserDefaults setBool:on forKey:kCallGuard];
+    [self applyCall];
 }
 
 - (void)checkRate {
@@ -1320,6 +1417,11 @@ static const int kLoudness[] = { 2, 4, 10, 18, 30 };
         setup(NO, PERM_UNKNOWN, @"setup-audio-tv");
         setup(NO, PERM_GRANTED, @"setup-done-tv");
         panel(30, YES, @"panel-tv");
+        _call = @[ @1 ];
+        panel(30, YES, @"panel-call");
+        _leftAlone = _call;
+        panel(30, YES, @"panel-call-on");
+        _call = _leftAlone = nil;
         _macOnly = _soft = NO;
         _connected = YES;
         _outputLabel = _name;

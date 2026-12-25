@@ -90,12 +90,25 @@ static AudioObjectID ownProcess(void) {
 }
 
 // ---- 通话
-// 判断方法：同一个软件既在用麦克风、又在放声音。只听写（只用麦克风）或只放歌的都不算。
+// 判断方法：同一个软件既在用麦克风、又在往这台显示器放声音。只听写（只用麦克风）、只放歌、
+// 或者戴着耳机通话（声音不走显示器）的都不算。
 
 static UInt32 processValue(AudioObjectID p, AudioObjectPropertySelector what) {
     UInt32 v = 0, size = sizeof v;
     AudioObjectPropertyAddress a = { what, kAudioObjectPropertyScopeGlobal, 0 };
     return AudioObjectGetPropertyData(p, &a, 0, NULL, &size, &v) == noErr ? v : 0;
+}
+
+// 这个进程正在用的设备里，有没有真的能录音的（want 为 0 时），或者有没有 want 这一台。
+// 均衡器之类的软件也会“录音”，但录的是别的软件的声音，它名下没有带输入的设备，靠这一点和通话软件区分
+static BOOL usesDevice(AudioObjectID p, AudioObjectPropertyScope scope, AudioDeviceID want) {
+    AudioObjectPropertyAddress a = { kAudioProcessPropertyDevices, scope, 0 };
+    AudioDeviceID list[32];
+    UInt32 size = sizeof list;
+    if (AudioObjectGetPropertyData(p, &a, 0, NULL, &size, list) != noErr || !size) return YES;     // 问不到，就按在用算
+    for (UInt32 i = 0; i < size / sizeof *list; i++)
+        if (want ? list[i] == want : inputChannels(list[i]) > 0) return YES;
+    return NO;
 }
 
 // 浏览器这类软件由好几个进程组成，找到它们共同归属的那个软件
@@ -109,11 +122,10 @@ static pid_t ownerOf(pid_t pid) {
     return owner > 0 ? owner : pid;
 }
 
-// 返回正在通话的那些进程（按编号从小到大），*app 是其中一个软件的进程号
-static NSArray<NSNumber *> *callProcesses(pid_t *app) {
+// 返回正在用 dev 外放通话的那些进程，按编号从小到大
+static NSArray<NSNumber *> *callProcesses(AudioDeviceID dev) {
     AudioObjectPropertyAddress a = { kAudioHardwarePropertyProcessObjectList, kAudioObjectPropertyScopeGlobal, 0 };
     UInt32 size = 0;
-    if (app) *app = 0;
     if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &a, 0, NULL, &size) != noErr || !size) return @[];
     AudioObjectID *list = calloc(1, size);
     if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &a, 0, NULL, &size, list) != noErr) size = 0;
@@ -121,15 +133,15 @@ static NSArray<NSNumber *> *callProcesses(pid_t *app) {
     audio_process *all = calloc((size_t)n + 1, sizeof *all);
     for (int i = 0; i < n; i++) {
         pid_t pid = (pid_t)processValue(list[i], kAudioProcessPropertyPID);
-        BOOL mic = processValue(list[i], kAudioProcessPropertyIsRunningInput) != 0;
-        all[i] = (audio_process){ pid ? ownerOf(pid) : 0, mic, processValue(list[i], kAudioProcessPropertyIsRunningOutput) != 0, 0 };
+        BOOL mic = processValue(list[i], kAudioProcessPropertyIsRunningInput) && usesDevice(list[i], kAudioObjectPropertyScopeInput, 0);
+        BOOL playing = processValue(list[i], kAudioProcessPropertyIsRunningOutput) && usesDevice(list[i], kAudioObjectPropertyScopeOutput, dev);
+        all[i] = (audio_process){ pid ? ownerOf(pid) : 0, mic, playing, 0 };
     }
     mark_calls(all, n, ownerOf(getpid()));
     NSMutableArray *found = [NSMutableArray array];
     for (int i = 0; i < n; i++) {
         if (!all[i].in_call) continue;
         [found addObject:@(list[i])];
-        if (app) *app = all[i].owner;
     }
     free(all);
     free(list);
