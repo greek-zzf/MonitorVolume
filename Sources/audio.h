@@ -1,0 +1,251 @@
+// 接过送往显示器的声音，在内存里调小后再播放。
+//
+// 有人用外放通话时，通话软件要拿“自己放出的声音”去抵消麦克风里的回音。我们接过去再放，声音就晚了一点、
+// 也变小了，它就抵消不干净。所以可以把正在通话的软件排除在外，见下面的“通话”。
+#pragma once
+#import <AppKit/AppKit.h>
+#import <CoreAudio/CoreAudio.h>
+#import <CoreAudio/AudioHardwareTapping.h>
+#import <CoreAudio/CATapDescription.h>
+#include <dlfcn.h>
+#include <stdatomic.h>
+#include <unistd.h>
+#include "core.h"
+
+// ---------------------------------------------------------------- 先减弱、再送给显示器
+
+// 查询和请求“系统音频录制”授权。没有授权时系统只会给出一片寂静，所以必须先确认再启动。
+enum { PERM_GRANTED = 0, PERM_DENIED = 1, PERM_UNKNOWN = 2, PERM_UNAVAILABLE = 3 };
+typedef int (*TCCPreflightFn)(CFStringRef, CFDictionaryRef);
+typedef void (*TCCRequestFn)(CFStringRef, CFDictionaryRef, void (^)(BOOL));
+static TCCPreflightFn tccPreflight;
+static TCCRequestFn tccRequest;
+#define AUDIO_SERVICE CFSTR("kTCCServiceAudioCapture")
+
+static void loadTCC(void) {
+    void *h = dlopen("/System/Library/PrivateFrameworks/TCC.framework/TCC", RTLD_LAZY);
+    if (!h) return;
+    tccPreflight = (TCCPreflightFn)dlsym(h, "TCCAccessPreflight");
+    tccRequest = (TCCRequestFn)dlsym(h, "TCCAccessRequest");
+}
+
+static int audioPermission(void) {
+    if (!tccPreflight || !tccRequest) return PERM_UNAVAILABLE;
+    int r = tccPreflight(AUDIO_SERVICE, NULL);
+    return r == 0 ? PERM_GRANTED : r == 1 ? PERM_DENIED : PERM_UNKNOWN;
+}
+
+static _Atomic float gGain = 1.0f;       // 目标音量，界面线程写，音频线程读
+static float gCurrentGain;               // 只在音频线程上用
+static _Atomic unsigned gCallbacks;
+static UInt32 gSkip;                     // 设备自己的输入声道数，接过来的声音排在它们后面
+
+static OSStatus gainIO(AudioObjectID dev, const AudioTimeStamp *now, const AudioBufferList *in,
+                       const AudioTimeStamp *inTime, AudioBufferList *out, const AudioTimeStamp *outTime,
+                       void *info) {
+    float target = atomic_load_explicit(&gGain, memory_order_relaxed);
+    render_gain(in, gSkip, out, gCurrentGain, target);
+    gCurrentGain = target;
+    atomic_fetch_add_explicit(&gCallbacks, 1, memory_order_relaxed);
+    return noErr;
+}
+
+static OSStatus silentIO(AudioObjectID dev, const AudioTimeStamp *now, const AudioBufferList *in,
+                         const AudioTimeStamp *inTime, AudioBufferList *out, const AudioTimeStamp *outTime,
+                         void *info) {
+    for (UInt32 b = 0; b < out->mNumberBuffers; b++)
+        if (out->mBuffers[b].mData) memset(out->mBuffers[b].mData, 0, out->mBuffers[b].mDataByteSize);
+    return noErr;
+}
+
+// 下面这些只在 gAudioQueue 上使用
+static dispatch_queue_t gAudioQueue;
+static AudioObjectID gTapID, gAggregate;
+static AudioDeviceIOProcID gProc;
+
+static UInt32 streamBytes(AudioObjectID dev, AudioObjectPropertyScope scope) {
+    AudioObjectPropertyAddress a = { kAudioDevicePropertyStreams, scope, 0 };
+    UInt32 size = 0;
+    return AudioObjectGetPropertyDataSize(dev, &a, 0, NULL, &size) == noErr ? size : 0;
+}
+
+static UInt32 inputChannels(AudioObjectID dev) {
+    AudioObjectPropertyAddress a = { kAudioDevicePropertyStreamConfiguration, kAudioObjectPropertyScopeInput, 0 };
+    UInt32 size = 0, n = 0;
+    if (AudioObjectGetPropertyDataSize(dev, &a, 0, NULL, &size) != noErr || !size) return 0;
+    AudioBufferList *list = calloc(1, size);
+    if (AudioObjectGetPropertyData(dev, &a, 0, NULL, &size, list) == noErr) n = channel_count(list);
+    free(list);
+    return n;
+}
+
+static AudioObjectID ownProcess(void) {
+    pid_t pid = getpid();
+    AudioObjectID obj = kAudioObjectUnknown;
+    UInt32 size = sizeof obj;
+    AudioObjectPropertyAddress a = { kAudioHardwarePropertyTranslatePIDToProcessObject,
+                                     kAudioObjectPropertyScopeGlobal, 0 };
+    AudioObjectGetPropertyData(kAudioObjectSystemObject, &a, sizeof pid, &pid, &size, &obj);
+    return obj;
+}
+
+// ---- 通话
+// 判断方法：同一个软件既在用麦克风、又在放声音。只听写（只用麦克风）或只放歌的都不算。
+
+static UInt32 processValue(AudioObjectID p, AudioObjectPropertySelector what) {
+    UInt32 v = 0, size = sizeof v;
+    AudioObjectPropertyAddress a = { what, kAudioObjectPropertyScopeGlobal, 0 };
+    return AudioObjectGetPropertyData(p, &a, 0, NULL, &size, &v) == noErr ? v : 0;
+}
+
+// 浏览器这类软件由好几个进程组成，找到它们共同归属的那个软件
+static pid_t ownerOf(pid_t pid) {
+    static pid_t (*responsible)(pid_t);
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        responsible = (pid_t (*)(pid_t))dlsym(RTLD_DEFAULT, "responsibility_get_pid_responsible_for_pid");
+    });
+    pid_t owner = responsible ? responsible(pid) : pid;
+    return owner > 0 ? owner : pid;
+}
+
+// 返回正在通话的那些进程（按编号从小到大），*app 是其中一个软件的进程号
+static NSArray<NSNumber *> *callProcesses(pid_t *app) {
+    AudioObjectPropertyAddress a = { kAudioHardwarePropertyProcessObjectList, kAudioObjectPropertyScopeGlobal, 0 };
+    UInt32 size = 0;
+    if (app) *app = 0;
+    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &a, 0, NULL, &size) != noErr || !size) return @[];
+    AudioObjectID *list = calloc(1, size);
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &a, 0, NULL, &size, list) != noErr) size = 0;
+    int n = (int)(size / sizeof *list);
+    audio_process *all = calloc((size_t)n + 1, sizeof *all);
+    for (int i = 0; i < n; i++) {
+        pid_t pid = (pid_t)processValue(list[i], kAudioProcessPropertyPID);
+        BOOL mic = processValue(list[i], kAudioProcessPropertyIsRunningInput) != 0;
+        all[i] = (audio_process){ pid ? ownerOf(pid) : 0, mic, processValue(list[i], kAudioProcessPropertyIsRunningOutput) != 0, 0 };
+    }
+    mark_calls(all, n, ownerOf(getpid()));
+    NSMutableArray *found = [NSMutableArray array];
+    for (int i = 0; i < n; i++) {
+        if (!all[i].in_call) continue;
+        [found addObject:@(list[i])];
+        if (app) *app = all[i].owner;
+    }
+    free(all);
+    free(list);
+    return [found sortedArrayUsingSelector:@selector(compare:)];
+}
+
+static AudioObjectID gMe;                       // 我们自己，永远排除
+static NSArray<NSNumber *> *gLeftAlone;         // 正在通话、不去动它声音的进程
+
+static NSArray<NSNumber *> *excluded(void) {
+    return [@[ @(gMe) ] arrayByAddingObjectsFromArray:gLeftAlone ?: @[]];
+}
+
+static void tapStop(void) {
+    if (gProc) {
+        AudioDeviceStop(gAggregate, gProc);
+        AudioDeviceDestroyIOProcID(gAggregate, gProc);
+        gProc = NULL;
+    }
+    if (gAggregate) { AudioHardwareDestroyAggregateDevice(gAggregate); gAggregate = 0; }
+    if (gTapID) { AudioHardwareDestroyProcessTap(gTapID); gTapID = 0; }
+}
+
+// 成功返回 0；失败返回出错的步骤编号，并把系统错误码放进 *err
+static int tapStart(AudioDeviceID dev, OSStatus *err) {
+    *err = noErr;
+    CFStringRef uidRef = NULL;
+    UInt32 size = sizeof uidRef;
+    AudioObjectPropertyAddress a = { kAudioDevicePropertyDeviceUID, kAudioObjectPropertyScopeGlobal, 0 };
+    *err = AudioObjectGetPropertyData(dev, &a, 0, NULL, &size, &uidRef);
+    if (*err != noErr || !uidRef) return 1;
+    NSString *uid = CFBridgingRelease(uidRef);
+
+    // 必须把自己排除在外，否则会把自己放出的声音再收回来
+    AudioObjectID me = ownProcess();
+    if (!me) {
+        AudioDeviceIOProcID warm = NULL;
+        if (AudioDeviceCreateIOProcID(dev, silentIO, NULL, &warm) == noErr) {
+            AudioDeviceStart(dev, warm);
+            for (int i = 0; i < 20 && !me; i++) { usleep(50000); me = ownProcess(); }
+            AudioDeviceStop(dev, warm);
+            AudioDeviceDestroyIOProcID(dev, warm);
+        }
+    }
+    if (!me) return 2;
+    gMe = me;
+
+    // 只接管送往显示器的声音，耳机、音箱等其他设备不受影响
+    CATapDescription *desc = [[CATapDescription alloc] initExcludingProcesses:excluded()
+                                                                 andDeviceUID:uid withStream:0];
+    desc.name = @"MonitorVolume";
+    [desc setPrivate:YES];
+    desc.muteBehavior = CATapMutedWhenTapped;
+    *err = AudioHardwareCreateProcessTap(desc, &gTapID);
+    if (*err != noErr || !gTapID) return 3;
+
+    AudioStreamBasicDescription fmt = { 0 };
+    size = sizeof fmt;
+    a.mSelector = kAudioTapPropertyFormat;
+    *err = AudioObjectGetPropertyData(gTapID, &a, 0, NULL, &size, &fmt);
+    if (*err != noErr || fmt.mFormatID != kAudioFormatLinearPCM ||
+        !(fmt.mFormatFlags & kAudioFormatFlagIsFloat) || fmt.mBitsPerChannel != 32) return 4;
+
+    NSDictionary *device = @{
+        @(kAudioAggregateDeviceNameKey): @"MonitorVolume",
+        @(kAudioAggregateDeviceUIDKey): NSUUID.UUID.UUIDString,
+        @(kAudioAggregateDeviceMainSubDeviceKey): uid,
+        @(kAudioAggregateDeviceIsPrivateKey): @YES,
+        @(kAudioAggregateDeviceIsStackedKey): @NO,
+        @(kAudioAggregateDeviceTapAutoStartKey): @NO,      // 设为 YES 会卡住其他 App 打开麦克风
+        @(kAudioAggregateDeviceSubDeviceListKey): @[ @{ @(kAudioSubDeviceUIDKey): uid } ],
+        @(kAudioAggregateDeviceTapListKey): @[ @{ @(kAudioSubTapUIDKey): desc.UUID.UUIDString,
+                                                  @(kAudioSubTapDriftCompensationKey): @YES } ],
+    };
+    *err = AudioHardwareCreateAggregateDevice((__bridge CFDictionaryRef)device, &gAggregate);
+    if (*err != noErr || !gAggregate) return 5;
+    for (int i = 0; i < 20; i++) {
+        if (streamBytes(gAggregate, kAudioObjectPropertyScopeInput) &&
+            streamBytes(gAggregate, kAudioObjectPropertyScopeOutput)) break;
+        usleep(50000);
+    }
+
+    UInt32 inputs = inputChannels(gAggregate);
+    gSkip = inputs > fmt.mChannelsPerFrame ? inputs - fmt.mChannelsPerFrame : 0;
+
+    gCurrentGain = 0.0f;
+    atomic_store(&gCallbacks, 0);
+    *err = AudioDeviceCreateIOProcID(gAggregate, gainIO, NULL, &gProc);
+    if (*err != noErr || !gProc) return 6;
+    *err = AudioDeviceStart(gAggregate, gProc);
+    if (*err != noErr) return 7;
+    for (int i = 0; i < 40; i++) {
+        if (atomic_load(&gCallbacks) > 2) return 0;
+        usleep(50000);
+    }
+    return 8;           // 启动了却没有动静：宁可退回原来的方式，也不能让你听不到声音
+}
+
+// 换一批不去动的进程。直接改正在工作的设置，其他声音不会中断；改不了就返回 NO，由调用的人重新启动
+static BOOL tapLeaveAlone(NSArray<NSNumber *> *processes) {
+    gLeftAlone = processes;
+    if (!gTapID) return YES;
+    AudioObjectPropertyAddress a = { kAudioTapPropertyDescription, kAudioObjectPropertyScopeGlobal, 0 };
+    CFTypeRef ref = NULL;
+    UInt32 size = sizeof ref;
+    if (AudioObjectGetPropertyData(gTapID, &a, 0, NULL, &size, &ref) != noErr || !ref) return NO;
+    CATapDescription *desc = CFBridgingRelease(ref);
+    desc.processes = excluded();
+    ref = (__bridge CFTypeRef)desc;
+    return AudioObjectSetPropertyData(gTapID, &a, 0, NULL, sizeof ref, &ref) == noErr;
+}
+
+static double nominalRate(AudioDeviceID dev) {
+    Float64 rate = 0;
+    UInt32 size = sizeof rate;
+    AudioObjectPropertyAddress a = { kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal, 0 };
+    AudioObjectGetPropertyData(dev, &a, 0, NULL, &size, &rate);
+    return rate;
+}

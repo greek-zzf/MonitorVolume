@@ -1,0 +1,43 @@
+name: 声音测试
+
+# 装一块虚拟声卡，真的放声音，检查调小声音和通话时的处理
+on:
+  workflow_dispatch:
+  push:
+    branches: ["**"]
+    paths: ["Sources/audio.h", "Sources/core.h", "Tests/audio_test.m", ".github/workflows/audio.yml"]
+
+jobs:
+  audio:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel, macos-14]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - name: 装虚拟声卡，给测试程序授权
+        run: |
+          brew install --cask blackhole-2ch
+          sudo killall coreaudiod || true
+          sleep 3
+          xcrun clang -mmacosx-version-min=14.2 -std=gnu11 -O2 -fobjc-arc -Wall -framework AppKit -framework CoreAudio \
+            -framework AudioToolbox -o "$RUNNER_TEMP/audio_test" Tests/audio_test.m
+          codesign --force --sign - "$RUNNER_TEMP/audio_test"
+          csrutil status || true
+          for db in "$HOME/Library/Application Support/com.apple.TCC/TCC.db" "/Library/Application Support/com.apple.TCC/TCC.db"; do
+            echo "== $db"
+            sudo sqlite3 "$db" "select service,client,client_type,auth_value from access where service in ('kTCCServiceMicrophone','kTCCServiceAudioCapture')" || true
+            for service in kTCCServiceAudioCapture kTCCServiceMicrophone; do
+              for client in $(sudo sqlite3 "$db" "select distinct client from access where client_type=1") /bin/bash "$RUNNER_TEMP/audio_test"; do
+                sudo sqlite3 "$db" "insert or replace into access (service,client,client_type,auth_value,auth_reason,auth_version,indirect_object_identifier_type,indirect_object_identifier,flags) values ('$service','$client',1,2,4,1,0,'UNUSED',0)" || true
+              done
+            done
+          done
+          sudo killall tccd || true
+      - name: 普通通话软件
+        run: LIST=1 "$RUNNER_TEMP/audio_test"
+      - name: 用系统通话模式的软件
+        if: always()
+        run: VOICE=1 "$RUNNER_TEMP/audio_test"

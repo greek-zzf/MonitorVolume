@@ -132,6 +132,22 @@ static void testMode(void) {
     }
 }
 
+static void testCalls(void) {
+    audio_process p[] = {
+        { 10, 0, 1, 0 },        // 音乐软件：只放声音
+        { 20, 1, 0, 0 },        // 听写：只用麦克风
+        { 30, 1, 1, 0 },        // 通话软件
+        { 40, 1, 0, 0 },        // 浏览器：用麦克风的进程
+        { 40, 0, 1, 0 },        // 浏览器：放声音的进程
+        { 40, 0, 0, 0 },        // 浏览器：别的进程，也一起算，免得它中途开始放声音
+        { 50, 1, 1, 0 },        // 我们自己
+        { 0, 1, 1, 0 },         // 查不到归属
+    };
+    int want[] = { 0, 0, 1, 1, 1, 1, 0, 0 };
+    mark_calls(p, 8, 50);
+    for (int i = 0; i < 8; i++) assert(p[i].in_call == want[i]);
+}
+
 static void testListens(void) {
     assert(monitor_listens(1, DDC_OK, 0, 1) == 1 && monitor_listens(1, DDC_OK, 0, 0) == 1);
     assert(monitor_listens(1, DDC_NO_REPLY, 0, 1) == 0);        // 电视不回答：不能当它听，否则音量调了没反应
@@ -178,17 +194,17 @@ static void testAudio(void) {
     float *i = in->mBuffers[0].mData, *o = out->mBuffers[0].mData;
     for (int f = 0; f < FRAMES; f++) { i[2 * f] = 1; i[2 * f + 1] = -1; }
 
-    render_gain(in, out, 0, 0.25f);                         // 平滑过渡，没有突变
+    render_gain(in, 0, out, 0, 0.25f);                         // 平滑过渡，没有突变
     assert(o[0] > 0 && o[0] < 0.001f);
     assert(fabsf(o[2 * FRAMES - 2] - 0.25f) < 1e-5f && fabsf(o[2 * FRAMES - 1] + 0.25f) < 1e-5f);
     for (int f = 1; f < FRAMES; f++) assert(fabsf(o[2 * f] - o[2 * f - 2]) < 0.001f);
 
     AudioBufferList *split = bufferList(2, 1, FRAMES);      // 左右声道分开存放
-    render_gain(in, split, 0.5f, 0.5f);
+    render_gain(in, 0, split, 0.5f, 0.5f);
     assert(((float *)split->mBuffers[0].mData)[7] == 0.5f && ((float *)split->mBuffers[1].mData)[7] == -0.5f);
 
     AudioBufferList *wide = bufferList(1, 8, FRAMES);       // 多出来的声道必须是静音
-    render_gain(in, wide, 1, 1);
+    render_gain(in, 0, wide, 1, 1);
     for (int f = 0; f < FRAMES; f++) {
         float *frame = (float *)wide->mBuffers[0].mData + 8 * f;
         assert(frame[0] == 1 && frame[1] == -1);
@@ -196,12 +212,18 @@ static void testAudio(void) {
     }
 
     in->mBuffers[0].mDataByteSize /= 2;                     // 数据不够时补静音，不能读越界
-    render_gain(in, out, 1, 1);
+    render_gain(in, 0, out, 1, 1);
     assert(o[FRAMES - 2] == 1 && o[FRAMES] == 0 && o[2 * FRAMES - 1] == 0);
 
     AudioBufferList *none = bufferList(0, 0, 0);            // 没有输入时输出静音
-    render_gain(none, out, 1, 1);
+    render_gain(none, 0, out, 1, 1);
     for (int f = 0; f < 2 * FRAMES; f++) assert(o[f] == 0);
+
+    AudioBufferList *mic = bufferList(2, 2, FRAMES);        // 设备自带的输入排在前面，不能把它放出来
+    for (int f = 0; f < 2 * FRAMES; f++) { ((float *)mic->mBuffers[0].mData)[f] = 9; ((float *)mic->mBuffers[1].mData)[f] = 0.5f; }
+    render_gain(mic, 2, out, 1, 1);
+    for (int f = 0; f < 2 * FRAMES; f++) assert(o[f] == 0.5f);
+    freeList(mic);
 
     freeList(in); freeList(out); freeList(split); freeList(wide); freeList(none);
 }
@@ -281,6 +303,7 @@ int main(void) {
     testMacOnly();
     testMode();
     testListens();
+    testCalls();
     testAfterMac();
     testAudio();
     testColors();

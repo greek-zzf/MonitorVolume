@@ -188,14 +188,26 @@ static UInt32 channel_count(const AudioBufferList *list) {
     return n;
 }
 
-// 把输入乘上音量写到输出；音量在这一小段里从 from 平滑过渡到 to，避免爆音
-static void render_gain(const AudioBufferList *in, AudioBufferList *out, float from, float to) {
-    UInt32 inputs = channel_count(in), outputs = channel_count(out);
+// 一个会发声或录音的进程；owner 是它所属的软件
+typedef struct { int owner, mic, playing, in_call; } audio_process;
+
+// 同一个软件既用麦克风又放声音，就当它在通话；me 是我们自己，不算
+static void mark_calls(audio_process *all, int n, int me) {
+    for (int i = 0; i < n; i++) {
+        int mic = 0, playing = 0;
+        for (int j = 0; j < n; j++) if (all[j].owner == all[i].owner) { mic |= all[j].mic; playing |= all[j].playing; }
+        all[i].in_call = all[i].owner > 0 && all[i].owner != me && mic && playing;
+    }
+}
+
+// 把输入乘上音量写到输出；输入的前 skip 个声道不是我们要的，跳过；音量在这一小段里从 from 平滑过渡到 to，避免爆音
+static void render_gain(const AudioBufferList *in, UInt32 skip, AudioBufferList *out, float from, float to) {
+    UInt32 inputs = channel_count(in) - skip, outputs = channel_count(out);
     for (UInt32 c = 0; c < outputs; c++) {
         UInt32 os = 0, of = 0, is = 0, inf = 0;
         float *o = channel_at(out, c, &os, &of);
         if (!o) continue;
-        const float *i = channel_at(in, inputs == 1 ? 0 : c, &is, &inf);
+        const float *i = channel_at(in, skip + (inputs == 1 ? 0 : c), &is, &inf);
         float step = of ? (to - from) / of : 0;
         for (UInt32 f = 0; f < of; f++)
             o[f * os] = (i && f < inf) ? i[f * is] * (from + step * (f + 1)) : 0.0f;
