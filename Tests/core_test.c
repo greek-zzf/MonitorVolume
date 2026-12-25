@@ -148,6 +148,14 @@ static void testCalls(void) {
     for (int i = 0; i < 8; i++) assert(p[i].in_call == want[i]);
 }
 
+static void testLeaveCall(void) {
+    for (int c = -1; c <= 1; c++) for (int a = 0; a <= 1; a++) assert(!should_leave_call(0, c, 1, a));
+    assert(should_leave_call(1, 1, 0.01f, 0) && !should_leave_call(1, 0, 1, 1));       // 选过就照办
+    assert(!should_leave_call(1, -1, 0.1f, 0));             // 没选过、现在很小声：不能突然变响
+    assert(should_leave_call(1, -1, 1, 0));                 // 本来就没减弱：放过也听不出区别
+    assert(should_leave_call(1, -1, 0.1f, 1));              // 已经放过了，通话中途调小滑块也不来回换
+}
+
 static void testListens(void) {
     assert(monitor_listens(1, DDC_OK, 0, 1) == 1 && monitor_listens(1, DDC_OK, 0, 0) == 1);
     assert(monitor_listens(1, DDC_NO_REPLY, 0, 1) == 0);        // 电视不回答：不能当它听，否则音量调了没反应
@@ -304,6 +312,7 @@ int main(void) {
     testMode();
     testListens();
     testCalls();
+    testLeaveCall();
     testAfterMac();
     testAudio();
     testColors();

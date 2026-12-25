@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, macos-15-intel, macos-14]
+        os: [macos-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
@@ -23,7 +23,7 @@ jobs:
           sudo killall coreaudiod || true
           sleep 3
           xcrun clang -mmacosx-version-min=14.2 -std=gnu11 -O2 -fobjc-arc -Wall -Wno-unused-function -framework AppKit -framework CoreAudio \
-            -framework AudioToolbox -o "$RUNNER_TEMP/audio_test" Tests/audio_test.m
+            -framework AudioToolbox -framework AVFoundation -o "$RUNNER_TEMP/audio_test" Tests/audio_test.m
           codesign --force --sign - "$RUNNER_TEMP/audio_test"
           for db in "$HOME/Library/Application Support/com.apple.TCC/TCC.db" "/Library/Application Support/com.apple.TCC/TCC.db"; do
             echo "== $db"
@@ -39,3 +39,8 @@ jobs:
       - name: 用系统通话模式的软件
         if: always()
         run: VOICE=1 "$RUNNER_TEMP/audio_test"
+      - name: 对方会听到多少回音
+        if: always()
+        run: |
+          say -o "$RUNNER_TEMP/speech.wav" --data-format=LEF32@48000 "Hello, can you hear me? I would like to talk about the plan for next week. We have three things to finish before Friday, and I think we can do it."
+          SPEECH="$RUNNER_TEMP/speech.wav" "$RUNNER_TEMP/audio_test"

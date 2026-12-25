@@ -4,6 +4,7 @@
 //   audio_test play <频率> [mic|voice]  扮演一个软件：放一个音；mic 同时用麦克风，voice 用系统的通话模式
 #include "../Sources/audio.h"
 #import <AudioToolbox/AudioToolbox.h>
+#import <AVFoundation/AVFoundation.h>
 #include <signal.h>
 #include <spawn.h>
 #include <sys/wait.h>
@@ -28,7 +29,10 @@ static AudioDeviceID findDevice(NSString *want) {
 
 // ---- 扮演一个软件
 static double gFreq, gPhase, gRate;
+static float *gSpeech;                   // 有真人声音时放它，没有就放一个音
+static unsigned gSpeechLength, gSpeechAt;
 static float nextSample(void) {
+    if (gSpeech) return gSpeech[gSpeechAt++ % gSpeechLength];
     gPhase += gFreq / gRate;
     if (gPhase >= 1) gPhase -= 1;
     return 0.25f * (float)sin(gPhase * 2 * M_PI);
@@ -50,14 +54,31 @@ static OSStatus voiceOut(void *ref, AudioUnitRenderActionFlags *fl, const AudioT
     return noErr;
 }
 static AudioUnit gUnit;
+static double gHeard;                    // 消过回音以后，麦克风里还剩多少声音
+static unsigned gHeardCount;
 static OSStatus voiceIn(void *ref, AudioUnitRenderActionFlags *fl, const AudioTimeStamp *t, UInt32 bus, UInt32 frames, AudioBufferList *io) {
     static float buf[8192];
     AudioBufferList l = { 1, { { 1, frames * 4, buf } } };
-    return AudioUnitRender(gUnit, fl, t, 1, frames, &l);
+    OSStatus e = AudioUnitRender(gUnit, fl, t, 1, frames, &l);
+    if (e == noErr) for (UInt32 f = 0; f < frames; f++) gHeard += buf[f] * buf[f];
+    gHeardCount += frames;
+    return e;
+}
+
+static void loadSpeech(const char *path) {
+    AVAudioFile *file = [[AVAudioFile alloc] initForReading:[NSURL fileURLWithPath:@(path)] error:NULL];
+    if (!file) { printf("  读不到人声文件\n"); return; }
+    AVAudioPCMBuffer *buf = [[AVAudioPCMBuffer alloc] initWithPCMFormat:file.processingFormat frameCapacity:(AVAudioFrameCount)file.length];
+    [file readIntoBuffer:buf error:NULL];
+    gSpeechLength = buf.frameLength;
+    float *copy = malloc(gSpeechLength * sizeof *copy);
+    memcpy(copy, buf.floatChannelData[0], gSpeechLength * sizeof *copy);
+    gSpeech = copy;
 }
 
 static int play(AudioDeviceID dev, double freq, NSString *mode) {
     gFreq = freq; gRate = nominalRate(dev);
+    if (getenv("SPEECH")) loadSpeech(getenv("SPEECH"));
     if ([mode isEqualToString:@"voice"]) {
         AudioComponentDescription d = { kAudioUnitType_Output, kAudioUnitSubType_VoiceProcessingIO, kAudioUnitManufacturer_Apple, 0, 0 };
         OSStatus e = AudioComponentInstanceNew(AudioComponentFindNext(NULL, &d), &gUnit);
@@ -82,10 +103,18 @@ static int play(AudioDeviceID dev, double freq, NSString *mode) {
     } else {
         AudioDeviceIOProcID p, m;
         AudioDeviceCreateIOProcID(dev, playIO, NULL, &p);
+        // 虚拟声卡同时带输入，说明白不用它，和只放声音的软件一样
+        AudioHardwareIOProcStreamUsage use = { (void *)p, 1, { 0 } };
+        AudioObjectPropertyAddress a = { kAudioDevicePropertyIOProcStreamUsage, kAudioObjectPropertyScopeInput, 0 };
+        OSStatus e = AudioObjectSetPropertyData(dev, &a, 0, NULL, sizeof use, &use);
+        if (e) printf("  关不掉输入 %d\n", (int)e);
         AudioDeviceStart(dev, p);
         if (mode) { AudioDeviceCreateIOProcID(dev, micIO, NULL, &m); AudioDeviceStart(dev, m); }
     }
-    for (;;) pause();
+    for (;;) {
+        usleep(1000000);
+        if (gHeardCount) { printf("H %.6f\n", sqrt(gHeard / gHeardCount)); fflush(stdout); gHeard = gHeardCount = 0; }
+    }
 }
 
 // ---- 录下声卡送回来的声音，看某个频率有多响
@@ -118,6 +147,7 @@ static void check(BOOL ok, NSString *what, double value) {
 }
 static BOOL near(double v, double want) { return fabs(v - want) < 0.03 + want * 0.08; }
 
+static posix_spawn_file_actions_t *gChildOut;
 static pid_t start(const char *self, const char *freq, const char *mode) {
     // 让它自立门户，不算在测试程序名下，和用户自己打开的软件一样
     int (*disclaim)(posix_spawnattr_t *, int) = (int (*)(posix_spawnattr_t *, int))dlsym(RTLD_DEFAULT, "responsibility_spawnattrs_setdisclaim");
@@ -127,9 +157,59 @@ static pid_t start(const char *self, const char *freq, const char *mode) {
     char *args[] = { (char *)self, "play", (char *)freq, (char *)mode, NULL };
     extern char **environ;
     pid_t pid = 0;
-    posix_spawn(&pid, self, NULL, &attr, args, environ);
-    usleep(1500000);
+    posix_spawn(&pid, self, gChildOut, &attr, args, environ);
+    usleep(3000000);
     return pid;
+}
+
+static void setDefaults(AudioDeviceID dev) {
+    for (int i = 0; i < 2; i++) {
+        AudioObjectPropertyAddress a = { i ? kAudioHardwarePropertyDefaultInputDevice : kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal, 0 };
+        AudioObjectSetPropertyData(kAudioObjectSystemObject, &a, 0, NULL, sizeof dev, &dev);
+    }
+}
+
+// 对方说的话从喇叭放出来，又进了麦克风：看系统的通话模式消掉以后还剩多少。
+// 虚拟声卡把放出的声音原样送回来，相当于麦克风紧贴着喇叭
+static double tapeLevel(unsigned count) {
+    double v = 0;
+    unsigned h = atomic_load(&gHead);
+    for (unsigned i = 0; i < count; i++) { double x = gTape[(h - count + i) % KEEP]; v += x * x; }
+    return sqrt(v / count);
+}
+static double echoLeft(int fd, const char *title) {
+    char buf[4096];
+    fcntl(fd, F_SETFL, O_NONBLOCK);
+    usleep(6000000);                                        // 给它时间适应
+    while (read(fd, buf, sizeof buf) > 0) { }
+    usleep(8000000);
+    double spoken = tapeLevel(48000 * 8), sum = 0;
+    int n = 0;
+    ssize_t got = read(fd, buf, sizeof buf - 1);
+    if (got > 0) { buf[got] = 0; for (char *p = strtok(buf, "\n"); p; p = strtok(NULL, "\n")) if (*p == 'H') { double h = atof(p + 2); sum += h * h; n++; } }
+    double left = n ? sqrt(sum / n) : -1;
+    printf("  %s：喇叭放出 %.4f，消完还剩 %.6f，压低了 %.1f 分贝（%d 次）\n", title, spoken, left, left > 0 ? 20 * log10(spoken / left) : 0, n);
+    return left;
+}
+static int echoTest(AudioDeviceID dev, const char *self) {
+    int fds[2];
+    pipe(fds);
+    posix_spawn_file_actions_t out;
+    posix_spawn_file_actions_init(&out);
+    posix_spawn_file_actions_adddup2(&out, fds[1], 1);
+    gChildOut = &out;
+    pid_t call = start(self, "0", "voice");
+    echoLeft(fds[0], "没装软件");
+    OSStatus err = 0;
+    atomic_store(&gGain, 0.3f);
+    int step = tapStart(dev, &err);
+    printf("  启动：步骤 %d，错误 %d；认出 %d 个通话进程\n", step, (int)err, (int)callProcesses(NULL).count);
+    echoLeft(fds[0], "改之前，通话也被接管");
+    tapLeaveAlone(callProcesses(NULL));
+    echoLeft(fds[0], "改之后，放过通话");
+    tapStop();
+    kill(call, SIGKILL);
+    return 0;
 }
 
 int main(int argc, const char *argv[]) {
@@ -140,11 +220,13 @@ int main(int argc, const char *argv[]) {
         if (!dev) { printf("没有找到虚拟声卡\n"); return 2; }
         if (argc > 2) return play(dev, atof(argv[2]), argc > 3 ? @(argv[3]) : nil);
 
+        setDefaults(dev);
         gRate = nominalRate(dev);
         printf("系统：%s，授权：%d，采样率：%.0f\n", NSProcessInfo.processInfo.operatingSystemVersionString.UTF8String, audioPermission(), gRate);
         AudioDeviceIOProcID tape;
         AudioDeviceCreateIOProcID(dev, tapeIO, NULL, &tape);
         AudioDeviceStart(dev, tape);
+        if (getenv("SPEECH")) return echoTest(dev, argv[0]);
         const char *self = argv[0], *voice = getenv("VOICE") ? "voice" : "mic";
 
         pid_t music = start(self, "440", NULL);
