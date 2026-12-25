@@ -138,11 +138,26 @@ static double loudness(unsigned from, unsigned count, double freq) {
     }
     return hypot(re, im) * 4 / count / 0.25;            // 1 表示和原来一样响
 }
-static double now(double freq) { unsigned n = 9600; return loudness(atomic_load(&gHead) - n, n, freq); }
+// 连续看两秒，取中间值。云端的机器偶尔会卡一下，所以把最小和最大也打印出来，好和没装软件时比较
+static double gLow, gHigh;
+static int byValue(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return x < y ? -1 : x > y; }
+static double now(double freq) {
+    enum { N = 20, SPAN = 4800 };
+    usleep(2100000);
+    unsigned head = atomic_load(&gHead);
+    double v[N];
+    for (int i = 0; i < N; i++) v[i] = loudness(head - (N - i) * SPAN, SPAN, freq);
+    qsort(v, N, sizeof *v, byValue);
+    gLow = v[0]; gHigh = v[N - 1];
+    return v[N / 2];
+}
 
 static int gFailed;
 static void check(BOOL ok, NSString *what, double value) {
-    printf("  %s %s（%.3f）\n", ok ? "✓" : "✗", what.UTF8String, value);
+    printf("  %s %s（%.3f", ok ? "✓" : "✗", what.UTF8String, value);
+    if (gHigh > 0) printf("，最小 %.3f，最大 %.3f", gLow, gHigh);
+    printf("）\n");
+    gLow = gHigh = 0;
     if (!ok) gFailed++;
 }
 static BOOL near(double v, double want) { return fabs(v - want) < 0.03 + want * 0.08; }
@@ -273,7 +288,7 @@ int main(int argc, const char *argv[]) {
             kill(c, SIGKILL); waitpid(c, NULL, 0);
             usleep(2000000);
         }
-        check(near(now(440), 1), @"没有接管时，音乐是原来的响度", now(440));
+        { double v = now(440); check(near(v, 1), @"没有接管时，音乐是原来的响度", v); }
 
         OSStatus err = 0;
         atomic_store(&gGain, 0.1f);
@@ -281,7 +296,7 @@ int main(int argc, const char *argv[]) {
         printf("  启动：步骤 %d，错误 %d，跳过 %u 个声道\n", step, (int)err, gSkip);
         if (step) { kill(music, SIGKILL); return 1; }
         usleep(800000);
-        check(near(now(440), 0.1), @"接管后，音乐变成一成，没有混进原声", now(440));
+        { double v = now(440); check(near(v, 0.1), @"接管后，音乐变成一成，没有混进原声", v); }
         check(callProcesses(dev).count == 0, @"只放音乐，不算通话", callProcesses(dev).count);
 
         pid_t call = start(self, "1000", voice);
@@ -293,9 +308,11 @@ int main(int argc, const char *argv[]) {
         BOOL live = tapLeaveAlone(who);
         check(live, @"不用重新启动就能放过它", live);
         usleep(1200000);
-        double music1 = now(440), call1 = now(1000);
+        double music1 = now(440), low = gLow, high = gHigh, call1 = now(1000), low1 = gLow, high1 = gHigh;
+        gLow = low; gHigh = high;
         if (getenv("VOICE")) check(music1 < 0.11, @"通话时，音乐没有变响（系统会自己压低它）", music1);
         else check(near(music1, 0.1), @"通话时，音乐仍然是一成", music1);
+        gLow = low1; gHigh = high1;
         if (getenv("VOICE")) check(call1 > alone * 0.4, @"通话声音恢复到没装软件时的水平（系统会自己调）", call1);
         else check(near(call1, 1), @"通话声音和没装软件时一样响", call1);
         double peak = 0;
@@ -307,8 +324,8 @@ int main(int argc, const char *argv[]) {
         check(callProcesses(dev).count == 0, @"挂断后，不再算通话", callProcesses(dev).count);
         check(tapLeaveAlone(@[]), @"恢复接管", 1);
         call = start(self, "1000", NULL);
-        check(near(now(1000), 0.1), @"恢复后，新的声音也会被调小", now(1000));
-        check(near(now(440), 0.1), @"恢复后，音乐仍然是一成", now(440));
+        { double v = now(1000); check(near(v, 0.1), @"恢复后，新的声音也会被调小", v); }
+        { double v = now(440); check(near(v, 0.1), @"恢复后，音乐仍然是一成", v); }
         unsigned c = atomic_load(&gCallbacks); usleep(300000);
         check(atomic_load(&gCallbacks) > c, @"声音处理一直在工作", atomic_load(&gCallbacks) - c);
 
@@ -335,7 +352,7 @@ int main(int argc, const char *argv[]) {
 
         tapStop();
         double after = 0;
-        for (int i = 0; i < 6 && !near(after, 1); i++) { usleep(500000); after = now(440); }     // 测试机偶尔会卡一下
+        for (int i = 0; i < 3 && !near(after, 1); i++) after = now(440);
         check(near(after, 1), @"退出后，恢复原来的响度", after);
         kill(call, SIGKILL); kill(music, SIGKILL);
         printf(gFailed ? "有 %d 项没通过\n" : "全部通过\n", gFailed);
