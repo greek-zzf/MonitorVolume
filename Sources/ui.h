@@ -383,6 +383,8 @@ static const CGFloat kInset = 24;
     return b;
 }
 
+// 通话提醒会在别的软件前面弹出来，这时一下就要点得动
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
 - (void)setText:(NSString *)text {
     NSMutableParagraphStyle *center = [[NSMutableParagraphStyle alloc] init];
     center.alignment = NSTextAlignmentCenter;

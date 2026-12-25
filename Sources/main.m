@@ -381,7 +381,7 @@ static CGEventRef onSystemKey(CGEventTapProxy proxy, CGEventType type, CGEventRe
     _macOnlyItem.toolTip = @"显示器不听指令、或者调了没反应时用";
     [self addTo:_moreMenu title:@"通话时避免回音" target:self action:@selector(toggleCallGuard:)];
     _callItem = _moreMenu.itemArray.lastObject;
-    _callItem.toolTip = @"外放通话、对方听到自己的回音时用";
+    _callItem.toolTip = @"外放通话时，对方听到自己的回音，或者你听到的声音太小时用";
     [self addTo:_moreMenu title:[@"关于 " stringByAppendingString:appName()] target:self action:@selector(showAbout:)];
     [_moreMenu addItem:[NSMenuItem separatorItem]];
     [self addTo:_moreMenu title:@"退出" target:self action:@selector(quit:)];
@@ -515,7 +515,7 @@ static CGEventRef onSystemKey(CGEventTapProxy proxy, CGEventType type, CGEventRe
     else if (_found && !_outputIsMonitor && !_connected) { notice = @"声音没从显示器播放"; button = @"去切换"; _noticeOpensSound = YES; }
     else if (!_macOnly && !_connected && !searching) { notice = @"现在还调不了音量"; button = @"看看原因"; }
     else if (!ready) { }                 // 正在找，或者正在接上声音，等一两秒就好
-    else if ([self callMayEcho]) { notice = @"通话中，对方可能有回音"; button = @"避免回音"; _noticeIsCall = YES; }
+    else if ([self callMayEcho]) { notice = @"通话可能有回音或太小声"; button = @"解决"; _noticeIsCall = YES; }
     else if (_leftAlone.count && [self gainFor:_volume] < BARELY_QUIETER) { notice = @"通话声音已恢复原响度"; button = @"改回来"; _noticeIsCall = YES; }
     else if (![self keysEnabled] && ![self skippedKeys]) { notice = @"键盘音量键还没启用"; button = @"去启用"; }
     else if (!_outputIsMonitor) { notice = @"声音没从显示器播放"; button = @"去切换"; _noticeOpensSound = YES; }
@@ -943,10 +943,9 @@ static const int kLoudness[] = { 2, 4, 10, 18, 30 };
     else if (_call.count && ++_callMissing < 5) return;     // 有些软件闭麦时会关掉麦克风，等几秒再算挂断
     BOOL began = who.count && !_call.count;
     if (who.count == 0 && _call.count == 0) return;
-    if (![who isEqual:_call ?: @[]]) {
-        _call = who;
-        [self applyCall];
-    }
+    BOOL changed = ![who isEqual:_call ?: @[]];
+    _call = who;
+    if (changed || [self shouldLeaveCall] != (_leftAlone.count > 0)) [self applyCall];
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     if (!began || ![self callMayEcho] || [defaults boolForKey:kCallAsked]) return;
     [defaults setBool:YES forKey:kCallAsked];
@@ -963,9 +962,12 @@ static const int kLoudness[] = { 2, 4, 10, 18, 30 };
     return _call.count && !_leftAlone.count && [self callChoice] < 0;
 }
 
+- (BOOL)shouldLeaveCall {
+    return should_leave_call(_call.count > 0, [self callChoice], [self gainFor:_volume], _leftAlone.count > 0);
+}
+
 - (void)applyCall {
-    BOOL leave = should_leave_call(_call.count > 0, [self callChoice], [self gainFor:_volume], _leftAlone.count > 0);
-    NSArray *want = leave ? _call : @[];
+    NSArray *want = [self shouldLeaveCall] ? _call : @[];
     if (![want isEqual:_leftAlone ?: @[]]) {
         _leftAlone = want;
         dispatch_async(gAudioQueue, ^{
@@ -991,9 +993,9 @@ static const int kLoudness[] = { 2, 4, 10, 18, 30 };
     if (on) {
         NSAlert *alert = [[NSAlert alloc] init];
         alert.messageText = @"通话的声音会变响";
-        alert.informativeText = [NSString stringWithFormat:@"要避免回音，通话声音就不能由 %@ 调小，会恢复原来的响度，可能比现在响很多。用音箱的话，请先调低一点。\n\n以后每次通话都会这样，其他声音不受影响。戴着连在 Mac 上的耳机通话，不需要打开它。", appName()];
+        alert.informativeText = [NSString stringWithFormat:@"要避免回音，通话声音就不能由 %@ 调小，会恢复原来的响度，可能比现在响很多。用音箱的话，请先调低一点。\n\n以后外放通话时都会这样，其他声音不受影响。随时可以在右上角“…”里改回来。", appName()];
         [alert addButtonWithTitle:@"取消"];
-        [alert addButtonWithTitle:@"避免回音"];
+        [alert addButtonWithTitle:@"继续"];
         [NSApp activate];
         if ([alert runModal] == NSAlertFirstButtonReturn) return;
     }

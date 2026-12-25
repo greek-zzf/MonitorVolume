@@ -1,7 +1,8 @@
 // 接过送往显示器的声音，在内存里调小后再播放。
 //
 // 有人用外放通话时，通话软件要拿“自己放出的声音”去抵消麦克风里的回音。我们接过去再放，声音就晚了一点、
-// 也变小了，它就抵消不干净。所以可以把正在通话的软件排除在外，见下面的“通话”。
+// 也变小了，它可能抵消不干净；用系统通话模式的软件，还会让系统把我们放的声音压到几乎听不见。
+// 所以可以把正在通话的软件排除在外，见下面的“通话”。
 #pragma once
 #import <AppKit/AppKit.h>
 #import <CoreAudio/CoreAudio.h>
@@ -152,7 +153,10 @@ static AudioObjectID gMe;                       // 我们自己，永远排除
 static NSArray<NSNumber *> *gLeftAlone;         // 正在通话、不去动它声音的进程
 
 static NSArray<NSNumber *> *excluded(void) {
-    return [@[ @(gMe) ] arrayByAddingObjectsFromArray:gLeftAlone ?: @[]];
+    NSMutableArray *list = [@[ @(gMe) ] mutableCopy];
+    for (NSNumber *p in gLeftAlone)             // 已经退出的软件不能再写进去，否则系统会拒绝
+        if (processValue(p.unsignedIntValue, kAudioProcessPropertyPID)) [list addObject:p];
+    return list;
 }
 
 static void tapStop(void) {
