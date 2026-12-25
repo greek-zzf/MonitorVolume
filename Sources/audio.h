@@ -106,7 +106,7 @@ static BOOL usesDevice(AudioObjectID p, AudioObjectPropertyScope scope, AudioDev
     AudioObjectPropertyAddress a = { kAudioProcessPropertyDevices, scope, 0 };
     AudioDeviceID list[32];
     UInt32 size = sizeof list;
-    if (AudioObjectGetPropertyData(p, &a, 0, NULL, &size, list) != noErr || !size) return YES;     // 问不到，就按在用算
+    if (AudioObjectGetPropertyData(p, &a, 0, NULL, &size, list) != noErr) return YES;     // 问不到，就按在用算；名单是空的，就是真的没有
     for (UInt32 i = 0; i < size / sizeof *list; i++)
         if (want ? list[i] == want : inputChannels(list[i]) > 0) return YES;
     return NO;

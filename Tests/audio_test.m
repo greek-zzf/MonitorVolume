@@ -154,6 +154,7 @@ static double now(double freq) {
 
 static int gFailed;
 static void check(BOOL ok, NSString *what, double value) {
+    if (value == (int)value && value != 1) gLow = gHigh = 0;
     printf("  %s %s（%.3f", ok ? "✓" : "✗", what.UTF8String, value);
     if (gHigh > 0) printf("，最小 %.3f，最大 %.3f", gLow, gHigh);
     printf("）\n");
@@ -345,6 +346,11 @@ int main(int argc, const char *argv[]) {
             other = start(self, "0", "tap");
             describe("在只有输出的声卡上接管声音的软件", other);
             unsetenv("ON");
+            AudioObjectPropertyAddress a = { kAudioHardwarePropertyTranslatePIDToProcessObject, kAudioObjectPropertyScopeGlobal, 0 };
+            AudioObjectID p = 0;
+            UInt32 size = sizeof p;
+            AudioObjectGetPropertyData(kAudioObjectSystemObject, &a, sizeof other, &other, &size, &p);
+            if (!processValue(p, kAudioProcessPropertyIsRunningInput)) printf("  （参考）它没能启动，下面两项不算数\n");
             check(callProcesses(screen).count == 0, @"均衡器之类的软件，不算通话", callProcesses(screen).count);
             check(callProcesses(dev).count == 0, @"在别的设备上放声音，不算通话", callProcesses(dev).count);
             kill(other, SIGKILL); waitpid(other, NULL, 0);
