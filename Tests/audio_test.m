@@ -162,6 +162,29 @@ static pid_t start(const char *self, const char *freq, const char *mode) {
     return pid;
 }
 
+// 看看系统怎么描述一个进程在用的设备，用来区分通话软件和均衡器之类
+static void describe(const char *title, pid_t pid) {
+    AudioObjectPropertyAddress a = { kAudioHardwarePropertyTranslatePIDToProcessObject, kAudioObjectPropertyScopeGlobal, 0 };
+    AudioObjectID p = 0;
+    UInt32 size = sizeof p;
+    AudioObjectGetPropertyData(kAudioObjectSystemObject, &a, sizeof pid, &pid, &size, &p);
+    printf("  （参考）%s：麦克风 %u，放音 %u\n", title, processValue(p, kAudioProcessPropertyIsRunningInput), processValue(p, kAudioProcessPropertyIsRunningOutput));
+    for (int in = 0; in < 2; in++) {
+        AudioObjectPropertyAddress b = { kAudioProcessPropertyDevices, in ? kAudioObjectPropertyScopeInput : kAudioObjectPropertyScopeOutput, 0 };
+        AudioDeviceID d[16];
+        size = sizeof d;
+        OSStatus e = AudioObjectGetPropertyData(p, &b, 0, NULL, &size, d);
+        printf("  （参考）    %s设备 %d 个，错误 %d：", in ? "输入" : "输出", e ? 0 : (int)(size / 4), (int)e);
+        for (UInt32 i = 0; !e && i < size / 4; i++) {
+            UInt32 t = 0, n = 4;
+            AudioObjectPropertyAddress c = { kAudioDevicePropertyTransportType, kAudioObjectPropertyScopeGlobal, 0 };
+            OSStatus f = AudioObjectGetPropertyData(d[i], &c, 0, NULL, &n, &t);
+            printf("%u(%c%c%c%c，错误 %d，输入声道 %u) ", d[i], t >> 24, t >> 16, t >> 8, t, (int)f, inputChannels(d[i]));
+        }
+        printf("\n");
+    }
+}
+
 static void setDefaults(AudioDeviceID dev) {
     for (int i = 0; i < 2; i++) {
         AudioObjectPropertyAddress a = { i ? kAudioHardwarePropertyDefaultInputDevice : kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal, 0 };
@@ -230,6 +253,16 @@ int main(int argc, const char *argv[]) {
         const char *self = argv[0], *voice = getenv("VOICE") ? "voice" : "mic";
 
         pid_t music = start(self, "440", NULL);
+        describe("只放音乐的软件", music);
+        double alone = 1;
+        if (getenv("VOICE")) {
+            pid_t c = start(self, "1000", voice);
+            describe("用系统通话模式的软件", c);
+            alone = now(1000);
+            printf("  （参考）没有接管时，通话 %.3f，音乐 %.3f\n", alone, now(440));
+            kill(c, SIGKILL); waitpid(c, NULL, 0);
+            usleep(2000000);
+        }
         check(near(now(440), 1), @"没有接管时，音乐是原来的响度", now(440));
 
         OSStatus err = 0;
@@ -244,12 +277,6 @@ int main(int argc, const char *argv[]) {
         pid_t call = start(self, "1000", voice), app = 0;
         NSArray *who = callProcesses(&app);
         check(who.count >= 1, @"认出了通话软件", who.count);
-        for (NSNumber *n in who) {
-            AudioObjectPropertyAddress a = { kAudioProcessPropertyDevices, kAudioObjectPropertyScopeInput, 0 };
-            AudioDeviceID d[16]; UInt32 size = sizeof d;
-            if (AudioObjectGetPropertyData(n.unsignedIntValue, &a, 0, NULL, &size, d) == noErr)
-                for (UInt32 i = 0; i < size / 4; i++) printf("  它用来录音的设备 %u（声卡是 %u）\n", d[i], dev);
-        }
         printf("  归属 %d，扮演通话的进程 %d；现在通话 %.3f，音乐 %.3f\n", app, call, now(1000), now(440));
 
         unsigned before = atomic_load(&gHead);
@@ -257,8 +284,9 @@ int main(int argc, const char *argv[]) {
         check(live, @"不用重新启动就能放过它", live);
         usleep(1200000);
         double music1 = now(440), call1 = now(1000);
-        check(near(music1, 0.1), @"通话时，音乐仍然是一成", music1);
-        check(getenv("VOICE") ? call1 > 0.3 : near(call1, 1), @"通话声音不再经过我们", call1);
+        if (getenv("VOICE")) check(music1 < 0.11, @"通话时，音乐没有变响（系统会自己压低它）", music1);
+        else check(near(music1, 0.1), @"通话时，音乐仍然是一成", music1);
+        check(near(call1, alone), @"通话声音和没装软件时一样响", call1);
         double peak = 0;
         for (unsigned at = before; at + 1200 < atomic_load(&gHead); at += 600) peak = fmax(peak, loudness(at, 1200, 440));
         check(peak < 0.2, @"切换的瞬间，音乐没有突然变响", peak);
@@ -273,7 +301,9 @@ int main(int argc, const char *argv[]) {
         unsigned c = atomic_load(&gCallbacks); usleep(300000);
         check(atomic_load(&gCallbacks) > c, @"声音处理一直在工作", atomic_load(&gCallbacks) - c);
 
+        describe("普通通话软件或刚才的第二个软件", call);
         pid_t other = start(self, "0", "tap");
+        describe("另一个接管声音的软件", other);
         usleep(1000000);
         printf("  （参考）同时开着另一个接管声音的软件：音乐 %.3f，算作通话的有 %d 个\n", now(440), (int)callProcesses(NULL).count);
         kill(other, SIGKILL); waitpid(other, NULL, 0);
