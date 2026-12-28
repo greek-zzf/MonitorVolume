@@ -261,6 +261,93 @@ static int echoTest(AudioDeviceID dev, const char *self) {
     return 0;
 }
 
+// ---- 自动救回：macOS 26 偶尔会突然送来一片空白
+static double gOutage, gPeak;
+// 把最近 seconds 秒按 0.1 秒一段看一遍，记下最长断了多久、最响有多响
+static void inspect(double seconds) {
+    enum { STEP = 4800 };
+    int n = (int)(seconds * gRate / STEP);
+    unsigned head = atomic_load(&gHead);
+    static double silent;
+    if (seconds < 0) { silent = gOutage = gPeak = 0; return; }
+    for (int i = n; i > 0; i--) {
+        double v = loudness(head - i * STEP, STEP, 440);
+        silent = v < 0.03 ? silent + 0.1 : 0;
+        gOutage = fmax(gOutage, silent);
+        gPeak = fmax(gPeak, v);
+    }
+}
+static BOOL tick(AudioDeviceID dev) {
+    usleep(1000000);
+    NSArray *playing;
+    scanProcesses(dev, &playing);
+    return tapWatch(dev, playing, NO);
+}
+static int watchTest(AudioDeviceID dev, const char *self) {
+    AudioDeviceIOProcID tape;
+    AudioDeviceCreateIOProcID(dev, tapeIO, NULL, &tape);
+    AudioDeviceStart(dev, tape);
+    OSStatus err = 0;
+    atomic_store(&gGain, 0.1f);
+    int rounds = atoi(getenv("WATCH")), seconds = atoi(getenv("LONG")), broken = 0, saves = 0;
+    pid_t music = start(self, "440", NULL);
+    printf("  需要看着：%d\n", needsWatching());
+
+    double worst = 0, loudest = 0;
+    for (int n = 0; n < rounds; n++) {
+        if (tapStart(dev, &err)) { check(NO, @"启动", err); break; }
+        usleep(500000);
+        inspect(-1);
+        int saved = 0;
+        for (int i = 0; i < 7; i++) { saved += tick(dev); inspect(1); }
+        if (saved || gOutage > 0.3) { broken++; saves += saved; printf("  第 %d 次：断了 %.1f 秒，重接 %d 次，最响 %.3f\n", n + 1, gOutage, saved, gPeak); }
+        worst = fmax(worst, gOutage); loudest = fmax(loudest, gPeak);
+        tapStop();
+        usleep(400000);
+    }
+    printf("→ 接管 %d 次，断过 %d 次，共重接 %d 次\n", rounds, broken, saves);
+    check(worst < 5, @"断了都能自己救回来，最久几秒", worst);
+    check(loudest < 0.25, @"重接的时候没有漏出原来的大音量", loudest);
+
+    if (needsWatching()) {
+        // 故意弄断：让正在用的这套收不到音乐
+        tapStart(dev, &err);
+        tick(dev); tick(dev);
+        AudioObjectPropertyAddress a = { kAudioHardwarePropertyTranslatePIDToProcessObject, kAudioObjectPropertyScopeGlobal, 0 };
+        AudioObjectID p = 0;
+        UInt32 size = sizeof p;
+        AudioObjectGetPropertyData(kAudioObjectSystemObject, &a, sizeof music, &music, &size, &p);
+        tapLeaveAlone(@[ @(p) ]);
+        gLeftAlone = nil;
+        int tries = 0;
+        while (tries < 8 && !tick(dev)) tries++;
+        { double v = now(440); check(near(v, 0.1), @"故意弄断以后，自动接了回来", v); }
+        tapStop();
+    }
+    kill(music, SIGKILL); waitpid(music, NULL, 0);
+
+    // 一直在放“没有声音的声音”：不能没完没了地重接；等它真的出声，要马上听得到
+    pid_t quiet = start(self, "0", NULL);
+    tapStart(dev, &err);
+    int again = 0;
+    for (int i = 0; i < 40; i++) again += tick(dev);
+    check(again <= 6, @"一直安静时，40 秒里只重接了几次", again);
+    music = start(self, "440", NULL);
+    for (int i = 0; i < 4; i++) tick(dev);
+    { double v = now(440); check(near(v, 0.1), @"安静之后再放音乐，听得到", v); }
+
+    inspect(-1);
+    saves = 0;
+    for (int i = 0; i < seconds; i++) { saves += tick(dev); inspect(1); }
+    printf("→ 连续播放 %d 秒，重接 %d 次，最久断了 %.1f 秒，最响 %.3f\n", seconds, saves, gOutage, gPeak);
+    check(gOutage < 5, @"连续播放时，断了也能救回来", gOutage);
+    check(gPeak < 0.25, @"连续播放时，没有突然变响", gPeak);
+    tapStop();
+    kill(music, SIGKILL); kill(quiet, SIGKILL);
+    printf(gFailed ? "有 %d 项没通过\n" : "全部通过\n", gFailed);
+    return gFailed ? 1 : 0;
+}
+
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         setbuf(stdout, NULL);
@@ -275,6 +362,7 @@ int main(int argc, const char *argv[]) {
         AudioDeviceIOProcID tape;
         AudioDeviceCreateIOProcID(dev, tapeIO, NULL, &tape);
         AudioDeviceStart(dev, tape);
+        if (getenv("WATCH")) return watchTest(dev, argv[0]);
         if (getenv("SPEECH")) return echoTest(dev, argv[0]);
         const char *self = argv[0], *voice = getenv("VOICE") ? "voice" : "mic";
 
@@ -294,7 +382,7 @@ int main(int argc, const char *argv[]) {
         OSStatus err = 0;
         atomic_store(&gGain, 0.1f);
         int step = tapStart(dev, &err);
-        printf("  启动：步骤 %d，错误 %d，跳过 %u 个声道\n", step, (int)err, gSkip);
+        printf("  启动：步骤 %d，错误 %d，跳过 %u 个声道\n", step, (int)err, gEngines[gUsing].skip);
         if (step) { kill(music, SIGKILL); return 1; }
         usleep(800000);
         { double v = now(440); check(near(v, 0.1), @"接管后，音乐变成一成，没有混进原声", v); }
@@ -339,8 +427,8 @@ int main(int argc, const char *argv[]) {
         call = start(self, "1000", NULL);
         { double v = now(1000); check(near(v, 0.1), @"恢复后，新的声音也会被调小", v); }
         { double v = now(440); check(near(v, 0.1), @"恢复后，音乐仍然是一成", v); }
-        unsigned c = atomic_load(&gCallbacks); usleep(300000);
-        check(atomic_load(&gCallbacks) > c, @"声音处理一直在工作", atomic_load(&gCallbacks) - c);
+        unsigned c = tapCallbacks(); usleep(300000);
+        check(tapCallbacks() > c, @"声音处理一直在工作", tapCallbacks() - c);
 
         describe("普通通话软件或刚才的第二个软件", call);
         pid_t other = start(self, "0", "tap");

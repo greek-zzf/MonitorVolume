@@ -158,6 +158,17 @@ static void testLeaveCall(void) {
     for (int c = -1; c <= 1; c++) for (int a = 0; a <= 1; a++) assert(!should_leave_call(1, c, 0, a));      // 静音就要真的没声音
 }
 
+static void testReconnect(void) {
+    assert(!should_reconnect(100, 0, 100, 0));              // 没有软件在放声音，本来就该安静
+    assert(!should_reconnect(0.5, 1, 100, 0));              // 歌曲之间的停顿
+    assert(should_reconnect(1, 1, 1, 0) && !should_reconnect(1, 1, 0.5, 0));
+    assert(!should_reconnect(9, 1, 1.5, 1) && should_reconnect(9, 1, 2, 1));       // 越试越慢
+    int times = 0;
+    double last = 0;
+    for (double t = 1; t <= 600; t++) if (should_reconnect(t, 1, t - last, times)) { times++; last = t; }
+    assert(times >= 20 && times <= 26);                     // 安静十分钟，也只重接二十来次
+}
+
 static void testListens(void) {
     assert(monitor_listens(1, DDC_OK, 0, 1) == 1 && monitor_listens(1, DDC_OK, 0, 0) == 1);
     assert(monitor_listens(1, DDC_NO_REPLY, 0, 1) == 0);        // 电视不回答：不能当它听，否则音量调了没反应
@@ -233,6 +244,9 @@ static void testAudio(void) {
     for (int f = 0; f < 2 * FRAMES; f++) { ((float *)mic->mBuffers[0].mData)[f] = 9; ((float *)mic->mBuffers[1].mData)[f] = 0.5f; }
     render_gain(mic, 2, out, 1, 1);
     for (int f = 0; f < 2 * FRAMES; f++) assert(o[f] == 0.5f);
+    assert(has_sound(mic, 0) && has_sound(mic, 2));
+    memset(mic->mBuffers[1].mData, 0, mic->mBuffers[1].mDataByteSize);
+    assert(has_sound(mic, 0) && !has_sound(mic, 2));        // 只有设备自带的输入有声音，不算
     freeList(mic);
 
     freeList(in); freeList(out); freeList(split); freeList(wide); freeList(none);
@@ -314,6 +328,7 @@ int main(void) {
     testMode();
     testListens();
     testCalls();
+    testReconnect();
     testLeaveCall();
     testAfterMac();
     testAudio();

@@ -188,6 +188,27 @@ static UInt32 channel_count(const AudioBufferList *list) {
     return n;
 }
 
+// 接过来的这一小段里有没有声音（前 skip 个声道不看）
+static int has_sound(const AudioBufferList *in, UInt32 skip) {
+    UInt32 n = channel_count(in);
+    for (UInt32 c = skip; c < n; c++) {
+        UInt32 s = 0, frames = 0;
+        const float *v = channel_at(in, c, &s, &frames);
+        for (UInt32 f = 0; v && f < frames; f++) if (v[f * s] != 0) return 1;
+    }
+    return 0;
+}
+
+// 有软件在放声音，我们却什么也没收到：要不要重新接一次。quiet 是已经多少秒没收到声音，waited 是离上次重接
+// （或者离情况变化）多少秒，tries 是这段安静里已经重接过几次。
+// 也可能它真的在放“没有声音的声音”（比如网页开着却没出声），所以越试越慢，最慢 30 秒一次
+#define QUIET_LIMIT 1.0
+static int should_reconnect(double quiet, int playing, double waited, int tries) {
+    if (!playing || quiet < QUIET_LIMIT) return 0;
+    double wait = QUIET_LIMIT * (double)(1 << (tries < 5 ? tries : 5));
+    return waited >= (wait < 30 ? wait : 30);
+}
+
 // 一个会发声或录音的进程；owner 是它所属的软件
 typedef struct { int owner, mic, playing, in_call; } audio_process;
 

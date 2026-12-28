@@ -12,9 +12,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, macos-15-intel]
+        os: [macos-latest, macos-15-intel, macos-26-intel]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v5
       - name: 装虚拟声卡，给测试程序授权
@@ -34,7 +34,10 @@ jobs:
             done
           done
           sudo killall tccd || true
+      - name: 声音断了能不能自己救回来
+        run: WATCH=40 LONG=240 "$RUNNER_TEMP/audio_test"
       - name: 普通通话软件
+        if: always()
         run: "$RUNNER_TEMP/audio_test"
       - name: 用系统通话模式的软件
         if: always()

@@ -15,7 +15,7 @@ jobs:
       fail-fast: false
       matrix:
         # Apple 芯片的机器有时要排很久的队，Intel 机器作为备用；两边打出来的都是 Apple 芯片版
-        os: [macos-latest, macos-15-intel]
+        os: [macos-latest, macos-15-intel, macos-26-intel]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5

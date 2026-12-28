@@ -276,7 +276,7 @@ static CGEventRef onSystemKey(CGEventTapProxy proxy, CGEventType type, CGEventRe
     NSArray<NSNumber *> *_call;         // 正在通话的进程，空的就是没有通话
     NSArray<NSNumber *> *_leftAlone;    // 其中已经放过、不去调小的
     int _callMissing;                   // 连续多少次没看到通话了
-    BOOL _checkingCalls;
+    BOOL _checkingCalls, _touched;      // _touched：上次检查之后，用户调过音量
     BOOL _sampling;             // 正在生成界面截图，状态是假的
 }
 
@@ -734,6 +734,7 @@ static CGEventRef onSystemKey(CGEventTapProxy proxy, CGEventType type, CGEventRe
 - (void)setVolume:(int)percent showHUD:(BOOL)hud {
     _volume = MAX(0, MIN(100, percent));
     _edits++;
+    _touched = YES;
     [NSUserDefaults.standardUserDefaults setInteger:_volume
         forKey:_macOnly ? kMacVolume : _soft ? kSoftVolume : kSavedVolume];
     [self updateUI];
@@ -920,7 +921,7 @@ static const int kLoudness[] = { 2, 4, 10, 18, 30 };
     calls.tolerance = 0.3;
 }
 
-// ---- 通话：放过通话软件的声音，对方才不会听到自己的回音
+// ---- 每秒看一次：声音是不是断了；有没有人在通话（放过通话软件的声音，对方才不会听到自己的回音）
 
 - (void)checkCalls {
     if (!_soft) {                               // 声音没有经过我们，不会有回音
@@ -930,8 +931,11 @@ static const int kLoudness[] = { 2, 4, 10, 18, 30 };
     if (_checkingCalls) return;
     _checkingCalls = YES;
     AudioDeviceID dev = _output;
+    BOOL touched = _touched;
+    _touched = NO;
     dispatch_async(gAudioQueue, ^{
-        NSArray *who = callProcesses(dev);
+        NSArray *playing, *who = scanProcesses(dev, &playing);
+        tapWatch(dev, playing, touched);
         dispatch_async(dispatch_get_main_queue(), ^{
             self->_checkingCalls = NO;
             if (self->_soft) [self callSeen:who];
@@ -1006,7 +1010,7 @@ static const int kLoudness[] = { 2, 4, 10, 18, 30 };
 - (void)checkRate {
     if (!_soft) return;
     double rate = nominalRate(_output);
-    unsigned callbacks = atomic_load(&gCallbacks);
+    unsigned callbacks = tapCallbacks();
     BOOL stalled = callbacks == _lastCallbacks;       // 声音处理停住了，也重新启动
     _lastCallbacks = callbacks;
     if ((rate > 0 && rate != _tapRate) || (stalled && !_screensAsleep)) [self reconcile:YES];
