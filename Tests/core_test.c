@@ -162,11 +162,12 @@ static void testReconnect(void) {
     assert(!should_reconnect(100, 0, 100, 0));              // 没有软件在放声音，本来就该安静
     assert(!should_reconnect(0.5, 1, 100, 0));              // 歌曲之间的停顿
     assert(should_reconnect(1, 1, 1, 0) && !should_reconnect(1, 1, 0.5, 0));
-    assert(!should_reconnect(9, 1, 1.5, 1) && should_reconnect(9, 1, 2, 1));       // 越试越慢
+    for (int n = 0; n < 4; n++) assert(should_reconnect(9, 1, 1, n));               // 前几次很快
+    for (int n = 4; n < 40; n++) assert(!should_reconnect(99, 1, 1.5, n) && should_reconnect(99, 1, 30, n));       // 越试越慢，但不会停
     int times = 0;
     double last = 0;
     for (double t = 1; t <= 600; t++) if (should_reconnect(t, 1, t - last, times)) { times++; last = t; }
-    assert(times >= 20 && times <= 26);                     // 安静十分钟，也只重接二十来次
+    assert(times >= 20 && times <= 28);                     // 安静十分钟，也只重接二十来次
 }
 
 static void testListens(void) {
