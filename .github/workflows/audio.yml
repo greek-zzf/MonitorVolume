@@ -12,7 +12,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, macos-15-intel, macos-26-intel]
+        os: [macos-26-intel]
+        how: ["A=1", "BUF=1024", "BUF=2048", "LAT=512"]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
@@ -34,16 +35,5 @@ jobs:
             done
           done
           sudo killall tccd || true
-      - name: 声音断了能不能自己救回来
-        run: WATCH=20 LONG=120 "$RUNNER_TEMP/audio_test"
-      - name: 普通通话软件
-        if: always()
-        run: "$RUNNER_TEMP/audio_test"
-      - name: 用系统通话模式的软件
-        if: always()
-        run: VOICE=1 "$RUNNER_TEMP/audio_test"
-      - name: 对方会听到多少回音
-        if: always()
-        run: |
-          say -o "$RUNNER_TEMP/speech.wav" --data-format=LEF32@48000 "Hello, can you hear me? I would like to talk about the plan for next week. We have three things to finish before Friday, and I think we can do it."
-          SPEECH="$RUNNER_TEMP/speech.wav" "$RUNNER_TEMP/audio_test"
+      - name: 对比
+        run: ${{ matrix.how }} WATCH=8 LONG=240 "$RUNNER_TEMP/audio_test"

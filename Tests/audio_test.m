@@ -348,7 +348,15 @@ static int watchTest(AudioDeviceID dev, const char *self) {
 
     inspect(-1);
     saves = 0;
-    for (int i = 0; i < seconds; i++) { saves += tick(dev); inspect(1); }
+    unsigned none = 0, torn = 0, all = 0;
+    for (int i = 0; i < seconds; i++) {
+        audio_engine *e = &gEngines[gUsing];
+        unsigned a = e->none, b = e->torn, c = e->callbacks;
+        BOOL swapped = tick(dev);
+        saves += swapped; inspect(1);
+        if (!swapped) { none += e->none - a; torn += e->torn - b; all += e->callbacks - c; }
+        if (i % 30 == 29) { printf("    → 到 %d 秒：重接 %d 次，全空 %u，缺一截 %u，共 %u 段\n", i + 1, saves, none, torn, all); }
+    }
     printf("→ 连续播放 %d 秒，重接 %d 次，最久断了 %.1f 秒，最响 %.3f\n", seconds, saves, gOutage, gPeak);
     check(gOutage < 10, @"连续播放时，断了也能救回来", gOutage);
     check(gPeak < 0.25, @"连续播放时，没有突然变响", gPeak);

@@ -45,7 +45,7 @@ typedef struct {
     AudioDeviceIOProcID proc;
     UInt32 skip;                         // 设备自己的输入声道数，接过来的声音排在它们后面
     float gain;                          // 只在音频线程上用
-    _Atomic unsigned callbacks;
+    _Atomic unsigned callbacks, none, torn;
     uint64_t started;
     _Atomic uint64_t heard;              // 最近一次收到完整声音的时间，0 是还没收到过
 } audio_engine;
@@ -59,7 +59,10 @@ static OSStatus gainIO(AudioObjectID dev, const AudioTimeStamp *now, const Audio
     float target = atomic_load_explicit(&gGain, memory_order_relaxed);
     render_gain(in, e->skip, out, e->gain, target);
     e->gain = target;
-    if (sound_state(in, e->skip) == SOUND_WHOLE) atomic_store_explicit(&e->heard, uptime(), memory_order_relaxed);
+    int st = sound_state(in, e->skip);
+    if (st == SOUND_NONE) e->none++;
+    if (st == SOUND_TORN) e->torn++;
+    if (st == SOUND_WHOLE) atomic_store_explicit(&e->heard, uptime(), memory_order_relaxed);
     atomic_fetch_add_explicit(&e->callbacks, 1, memory_order_relaxed);
     return noErr;
 }
@@ -243,7 +246,8 @@ static int engineStart(audio_engine *e, AudioDeviceID dev, OSStatus *err) {
         @(kAudioAggregateDeviceTapAutoStartKey): @NO,      // 设为 YES 会卡住其他 App 打开麦克风
         @(kAudioAggregateDeviceSubDeviceListKey): @[ @{ @(kAudioSubDeviceUIDKey): uid } ],
         @(kAudioAggregateDeviceTapListKey): @[ @{ @(kAudioSubTapUIDKey): desc.UUID.UUIDString,
-                                                  @(kAudioSubTapDriftCompensationKey): @YES } ],
+                                                  @(kAudioSubTapDriftCompensationKey): @YES,
+                                                  @(kAudioSubTapExtraInputLatencyKey): @(getenv("LAT") ? atoi(getenv("LAT")) : 0) } ],
     };
     *err = AudioHardwareCreateAggregateDevice((__bridge CFDictionaryRef)device, &e->aggregate);
     if (*err != noErr || !e->aggregate) return 5;
@@ -256,6 +260,13 @@ static int engineStart(audio_engine *e, AudioDeviceID dev, OSStatus *err) {
     UInt32 inputs = inputChannels(e->aggregate);
     e->skip = inputs > fmt.mChannelsPerFrame ? inputs - fmt.mChannelsPerFrame : 0;
 
+    if (getenv("BUF")) {
+        AudioObjectPropertyAddress q = { kAudioDevicePropertyBufferFrameSize, kAudioObjectPropertyScopeGlobal, 0 };
+        UInt32 want = (UInt32)atoi(getenv("BUF"));
+        OSStatus r = AudioObjectSetPropertyData(e->aggregate, &q, 0, NULL, sizeof want, &want);
+        if (r) printf("  设不了缓冲 %d\n", (int)r);
+    }
+    e->none = e->torn = 0;
     e->gain = 0.0f;
     atomic_store(&e->callbacks, 0);
     atomic_store(&e->heard, 0);
