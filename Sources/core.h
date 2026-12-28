@@ -201,12 +201,13 @@ static void mark_calls(audio_process *all, int n, int me) {
 }
 
 // 通话的声音要不要放过、不去调小它。choice 是用户的选择：1 要，0 不要，-1 还没选过。
-// 没选过时，只在听不出区别的情况下才自动放过，否则通话声音会突然变响，要先问一声
+// 没选过时，只在听不出区别的情况下才自动放过，否则通话声音会突然变响，要先问一声；用户把音量调小，就马上接回来，
+// 不能让他调了没反应。静音时一律接回来，保证真的没有声音
 #define BARELY_QUIETER 0.7f
 static int should_leave_call(int inCall, int choice, float gain, int already) {
-    if (!inCall) return 0;
+    if (!inCall || gain <= 0) return 0;
     if (choice >= 0) return choice;
-    return already || gain >= BARELY_QUIETER;
+    return gain >= (already ? 0.6f : BARELY_QUIETER);       // 留一点余地，免得在分界线上来回换
 }
 
 // 把输入乘上音量写到输出；输入的前 skip 个声道不是我们要的，跳过；音量在这一小段里从 from 平滑过渡到 to，避免爆音

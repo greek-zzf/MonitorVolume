@@ -516,7 +516,7 @@ static CGEventRef onSystemKey(CGEventTapProxy proxy, CGEventType type, CGEventRe
     else if (!_macOnly && !_connected && !searching) { notice = @"现在还调不了音量"; button = @"看看原因"; }
     else if (!ready) { }                 // 正在找，或者正在接上声音，等一两秒就好
     else if ([self callMayEcho]) { notice = @"通话可能有回音或太小声"; button = @"解决"; _noticeIsCall = YES; }
-    else if (_leftAlone.count && [self gainFor:_volume] < BARELY_QUIETER) { notice = @"通话声音已恢复原响度"; button = @"改回来"; _noticeIsCall = YES; }
+    else if (_leftAlone.count && [self callChoice] == 1 && [self gainFor:_volume] < BARELY_QUIETER) { notice = @"通话声音已恢复原响度"; button = @"改回来"; _noticeIsCall = YES; }
     else if (![self keysEnabled] && ![self skippedKeys]) { notice = @"键盘音量键还没启用"; button = @"去启用"; }
     else if (!_outputIsMonitor) { notice = @"声音没从显示器播放"; button = @"去切换"; _noticeOpensSound = YES; }
     _notice.hidden = notice == nil;
@@ -739,6 +739,7 @@ static CGEventRef onSystemKey(CGEventTapProxy proxy, CGEventType type, CGEventRe
     [self updateUI];
     if (hud) [self flashHUD];
     if (_soft) atomic_store(&gGain, [self gainFor:_volume]);
+    if ([self shouldLeaveCall] != (_leftAlone.count > 0)) [self applyCall];       // 通话声音马上跟着变
     if (!_macOnly) [self sendHardware:_soft ? soft_hardware(_volume) : _volume];
 }
 
@@ -941,13 +942,12 @@ static const int kLoudness[] = { 2, 4, 10, 18, 30 };
 - (void)callSeen:(NSArray<NSNumber *> *)who {
     if (who.count) _callMissing = 0;
     else if (_call.count && ++_callMissing < 5) return;     // 有些软件闭麦时会关掉麦克风，等几秒再算挂断
-    BOOL began = who.count && !_call.count;
     if (who.count == 0 && _call.count == 0) return;
     BOOL changed = ![who isEqual:_call ?: @[]];
     _call = who;
     if (changed || [self shouldLeaveCall] != (_leftAlone.count > 0)) [self applyCall];
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-    if (!began || ![self callMayEcho] || [defaults boolForKey:kCallAsked]) return;
+    if (![self callMayEcho] || [defaults boolForKey:kCallAsked]) return;
     [defaults setBool:YES forKey:kCallAsked];
     [self offerCallGuard];
 }
@@ -959,7 +959,7 @@ static const int kLoudness[] = { 2, 4, 10, 18, 30 };
 
 // 正在通话，而且声音经过我们、又还没决定怎么办
 - (BOOL)callMayEcho {
-    return _call.count && !_leftAlone.count && [self callChoice] < 0;
+    return _call.count && !_leftAlone.count && _volume > 0 && [self callChoice] < 0;
 }
 
 - (BOOL)shouldLeaveCall {
@@ -980,7 +980,7 @@ static const int kLoudness[] = { 2, 4, 10, 18, 30 };
 
 // 第一次遇到时，自动打开面板问一声。不抢焦点，不理它就自己收起来
 - (void)offerCallGuard {
-    if (_panel.shown) return;
+    if (_panel.shown || !_item.button.window) return;
     [self updateUI];
     [_panel showRelativeToRect:_item.button.bounds ofView:_item.button preferredEdge:NSRectEdgeMinY];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{

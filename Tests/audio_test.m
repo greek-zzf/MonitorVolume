@@ -320,6 +320,18 @@ int main(int argc, const char *argv[]) {
         for (unsigned at = before; at + 1200 < atomic_load(&gHead); at += 600) peak = fmax(peak, loudness(at, 1200, 440));
         check(peak < 0.2, @"切换的瞬间，音乐没有突然变响", peak);
 
+        if (!getenv("VOICE")) {
+            // 通话还在继续，用户调小音量或按了静音：通话声音要跟着变
+            check(tapLeaveAlone(@[]), @"通话中途接回来", 1);
+            { double v = now(1000); check(near(v, 0.1), @"通话中途调小，通话声音跟着变小", v); }
+            atomic_store(&gGain, 0);
+            { double v = now(1000); check(v < 0.001, @"通话中途静音，通话声音真的没有了", v); }
+            { double v = now(440); check(v < 0.001, @"静音时，音乐也没有了", v); }
+            atomic_store(&gGain, 0.1f);
+            check(tapLeaveAlone(who), @"取消静音，再次放过", 1);
+            { double v = now(1000); check(near(v, 1), @"取消静音后，通话声音恢复", v); }
+        }
+
         kill(call, SIGKILL); waitpid(call, NULL, 0);
         usleep(1200000);
         check(callProcesses(dev).count == 0, @"挂断后，不再算通话", callProcesses(dev).count);

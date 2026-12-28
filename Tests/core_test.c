@@ -153,7 +153,9 @@ static void testLeaveCall(void) {
     assert(should_leave_call(1, 1, 0.01f, 0) && !should_leave_call(1, 0, 1, 1));       // 选过就照办
     assert(!should_leave_call(1, -1, 0.1f, 0));             // 没选过、现在很小声：不能突然变响
     assert(should_leave_call(1, -1, 1, 0));                 // 本来就没减弱：放过也听不出区别
-    assert(should_leave_call(1, -1, 0.1f, 1));              // 已经放过了，通话中途调小滑块也不来回换
+    assert(!should_leave_call(1, -1, 0.1f, 1));             // 没选过、中途调小音量：通话声音要跟着变小
+    assert(should_leave_call(1, -1, 0.65f, 1) && !should_leave_call(1, -1, 0.65f, 0));      // 分界线附近不来回换
+    for (int c = -1; c <= 1; c++) for (int a = 0; a <= 1; a++) assert(!should_leave_call(1, c, 0, a));      // 静音就要真的没声音
 }
 
 static void testListens(void) {
