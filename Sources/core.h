@@ -188,18 +188,26 @@ static UInt32 channel_count(const AudioBufferList *list) {
     return n;
 }
 
-// 接过来的这一小段里有没有声音（前 skip 个声道不看）
-static int has_sound(const AudioBufferList *in, UInt32 skip) {
-    UInt32 n = channel_count(in);
-    for (UInt32 c = skip; c < n; c++) {
-        UInt32 s = 0, frames = 0;
-        const float *v = channel_at(in, c, &s, &frames);
-        for (UInt32 f = 0; v && f < frames; f++) if (v[f * s] != 0) return 1;
+// 接过来的这一小段声音是否完整（前 skip 个声道不看）：0 全是空白，1 缺了一截，2 完整。
+// 正常的声音几乎不会连着很多个采样都正好是 0，连着超过十六分之一就算缺
+enum { SOUND_NONE = 0, SOUND_TORN = 1, SOUND_WHOLE = 2 };
+static int sound_state(const AudioBufferList *in, UInt32 skip) {
+    UInt32 n = channel_count(in), total = 0, run = 0, longest = 0, sounding = 0, s = 0, frames = 0;
+    if (n <= skip || !channel_at(in, skip, &s, &total)) return SOUND_NONE;
+    for (UInt32 f = 0; f < total; f++) {
+        int zero = 1;
+        for (UInt32 c = skip; c < n && zero; c++) {
+            const float *v = channel_at(in, c, &s, &frames);
+            if (v && f < frames && v[f * s] != 0) zero = 0;
+        }
+        run = zero ? run + 1 : 0;
+        if (run > longest) longest = run;
+        sounding += !zero;
     }
-    return 0;
+    return !sounding ? SOUND_NONE : longest * 16 > total ? SOUND_TORN : SOUND_WHOLE;
 }
 
-// 有软件在放声音，我们却什么也没收到：要不要重新接一次。quiet 是已经多少秒没收到声音，waited 是离上次重接
+// 有软件在放声音，我们却收不到完整的声音：要不要重新接一次。quiet 是已经多少秒没收到完整的声音，waited 是离上次重接
 // （或者离情况变化）多少秒，tries 是这段安静里已经重接过几次。
 // 也可能它真的在放“没有声音的声音”（比如网页开着却没出声），所以越试越慢，最慢 30 秒一次。
 // 重接后的也可能还是坏的，所以前几次不能等太久

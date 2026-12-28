@@ -245,9 +245,14 @@ static void testAudio(void) {
     for (int f = 0; f < 2 * FRAMES; f++) { ((float *)mic->mBuffers[0].mData)[f] = 9; ((float *)mic->mBuffers[1].mData)[f] = 0.5f; }
     render_gain(mic, 2, out, 1, 1);
     for (int f = 0; f < 2 * FRAMES; f++) assert(o[f] == 0.5f);
-    assert(has_sound(mic, 0) && has_sound(mic, 2));
-    memset(mic->mBuffers[1].mData, 0, mic->mBuffers[1].mDataByteSize);
-    assert(has_sound(mic, 0) && !has_sound(mic, 2));        // 只有设备自带的输入有声音，不算
+    float *tapped = mic->mBuffers[1].mData;
+    assert(sound_state(mic, 2) == SOUND_WHOLE);
+    memset(tapped, 0, sizeof(float) * 2 * (FRAMES / 5));    // 每一段都缺了五分之一
+    assert(sound_state(mic, 2) == SOUND_TORN);
+    for (int f = 0; f < 2 * FRAMES; f++) tapped[f] = f % 2 ? 0 : 0.1f * (f % 9);       // 只有左声道，偶尔碰到 0：完整
+    assert(sound_state(mic, 2) == SOUND_WHOLE);
+    memset(tapped, 0, mic->mBuffers[1].mDataByteSize);
+    assert(sound_state(mic, 0) == SOUND_WHOLE && sound_state(mic, 2) == SOUND_NONE);   // 设备自带的输入不算
     freeList(mic);
 
     freeList(in); freeList(out); freeList(split); freeList(wide); freeList(none);

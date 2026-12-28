@@ -47,7 +47,7 @@ typedef struct {
     float gain;                          // 只在音频线程上用
     _Atomic unsigned callbacks;
     uint64_t started;
-    _Atomic uint64_t heard;              // 最近一次收到声音的时间，0 是还没收到过
+    _Atomic uint64_t heard;              // 最近一次收到完整声音的时间，0 是还没收到过
 } audio_engine;
 
 static uint64_t uptime(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
@@ -59,7 +59,7 @@ static OSStatus gainIO(AudioObjectID dev, const AudioTimeStamp *now, const Audio
     float target = atomic_load_explicit(&gGain, memory_order_relaxed);
     render_gain(in, e->skip, out, e->gain, target);
     e->gain = target;
-    if (has_sound(in, e->skip)) atomic_store_explicit(&e->heard, uptime(), memory_order_relaxed);
+    if (sound_state(in, e->skip) == SOUND_WHOLE) atomic_store_explicit(&e->heard, uptime(), memory_order_relaxed);
     atomic_fetch_add_explicit(&e->callbacks, 1, memory_order_relaxed);
     return noErr;
 }
@@ -277,8 +277,8 @@ static int tapStart(AudioDeviceID dev, OSStatus *err) {
 }
 
 // ---- 自动救回
-// macOS 26 有个毛病：接管一段时间后，系统送来的声音会突然全是空白，而原来的声音仍被静音，于是什么都听不到，
-// 只有整个拆掉重建才会好。所以每秒看一次：有软件在放声音、我们却没收到，就重新接一次。
+// macOS 26 有个毛病：接管一段时间后，系统送来的声音会突然全是空白，或者每一小段都缺一截，而原来的声音仍被静音，
+// 于是什么都听不到，或者沙沙响。只有整个拆掉重建才会好。所以每秒看一次：有软件在放声音、我们却收不到完整的，就重新接一次。
 // 先接新的再拆旧的，这样原来的声音一直是静音的，不会突然冒出一声大的
 
 static BOOL needsWatching(void) {               // 旧系统没有这个毛病（用旧工具编译的软件看到的 26 是 16）
